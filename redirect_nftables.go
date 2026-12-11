@@ -27,6 +27,12 @@ func (r *autoRedirect) setupNFTables() error {
 		Family: nftables.TableFamilyINet,
 	})
 
+	if err = r.nftablesWorkloadIngressSet(nft, table, false); err != nil {
+		return err
+	}
+	if err = r.nftablesServiceDNSSet(nft, table, false); err != nil {
+		return err
+	}
 	err = r.nftablesCreateAddressSets(nft, table, false)
 	if err != nil {
 		return err
@@ -53,13 +59,20 @@ func (r *autoRedirect) setupNFTables() error {
 
 	skipOutput := len(r.tunOptions.IncludeInterface) > 0 && !common.Contains(r.tunOptions.IncludeInterface, "lo") || common.Contains(r.tunOptions.ExcludeInterface, "lo")
 	if !skipOutput {
+		outputPriority := nftables.ChainPriorityMangle
+		if r.tunOptions.AutoRoute {
+			outputPriority = nftables.ChainPriorityRef(*nftables.ChainPriorityNATDest + 1)
+		}
 		chainOutput := nft.AddChain(&nftables.Chain{
 			Name:     "output",
 			Table:    table,
 			Hooknum:  nftables.ChainHookOutput,
-			Priority: nftables.ChainPriorityMangle,
+			Priority: outputPriority,
 			Type:     nftables.ChainTypeNAT,
 		})
+		if r.tunOptions.AutoRoute {
+			nftablesPreserveOutputDNAT(nft, table, chainOutput)
+		}
 		if r.tunOptions.AutoRedirectMarkMode {
 			err = r.nftablesCreateExcludeRules(nft, table, chainOutput)
 			if err != nil {
@@ -83,13 +96,20 @@ func (r *autoRedirect) setupNFTables() error {
 					return err
 				}
 			}
+			outputRoutePriority := nftables.ChainPriorityMangle
+			if r.tunOptions.AutoRoute {
+				outputRoutePriority = nftables.ChainPriorityRef(*outputPriority + 1)
+			}
 			chainOutputUDP := nft.AddChain(&nftables.Chain{
 				Name:     "output_udp_icmp",
 				Table:    table,
 				Hooknum:  nftables.ChainHookOutput,
-				Priority: nftables.ChainPriorityMangle,
+				Priority: outputRoutePriority,
 				Type:     nftables.ChainTypeRoute,
 			})
+			if r.tunOptions.AutoRoute {
+				nftablesPreserveOutputDNAT(nft, table, chainOutputUDP)
+			}
 			err = r.nftablesCreateExcludeRules(nft, table, chainOutputUDP)
 			if err != nil {
 				return err
@@ -97,6 +117,9 @@ func (r *autoRedirect) setupNFTables() error {
 			r.nftablesCreateUnreachable(nft, table, chainOutputUDP)
 			r.nftablesCreateMark(nft, table, chainOutputUDP)
 		} else {
+			if err = r.nftablesServiceDNSBypass(nft, table, chainOutput); err != nil {
+				return err
+			}
 			err = r.nftablesCreateRedirect(nft, table, chainOutput, &expr.Meta{
 				Key:      expr.MetaKeyOIFNAME,
 				Register: 1,
@@ -182,6 +205,7 @@ func (r *autoRedirect) setupNFTables() error {
 				},
 			},
 		})
+		r.nftablesPreserveNativeWorkload(nft, table, chainPreRoutingUDP)
 		nft.AddRule(&nftables.Rule{
 			Table: table,
 			Chain: chainPreRoutingUDP,
@@ -286,6 +310,11 @@ func (r *autoRedirect) setupNFTables() error {
 	return nil
 }
 
+func nftablesPreserveOutputDNAT(nft *nftables.Conn, table *nftables.Table, chain *nftables.Chain) {
+	expressions := append(nftablesDNATStatusExpressions(), &expr.Counter{}, &expr.Verdict{Kind: expr.VerdictReturn})
+	nft.AddRule(&nftables.Rule{Table: table, Chain: chain, Exprs: expressions})
+}
+
 // TODO; test is this works
 func (r *autoRedirect) nftablesUpdateLocalAddressSet() error {
 	newLocalAddresses := common.FlatMap(r.interfaceFinder.Interfaces(), func(it control.Interface) []netip.Prefix {
@@ -293,7 +322,7 @@ func (r *autoRedirect) nftablesUpdateLocalAddressSet() error {
 			return it.Name == "lo" || prefix.Addr().IsGlobalUnicast()
 		})
 	})
-	if slices.Equal(newLocalAddresses, r.localAddresses) {
+	if slices.Equal(newLocalAddresses, r.localAddresses) && !r.tunOptions.AutoRoute {
 		return nil
 	}
 	nft, err := nftables.New()
@@ -303,6 +332,9 @@ func (r *autoRedirect) nftablesUpdateLocalAddressSet() error {
 	defer nft.CloseLasting()
 	table, err := nft.ListTableOfFamily(r.tableName, nftables.TableFamilyINet)
 	if err != nil {
+		return err
+	}
+	if err = r.nftablesWorkloadIngressSet(nft, table, true); err != nil {
 		return err
 	}
 	err = r.nftablesCreateLocalAddressSets(nft, table, newLocalAddresses, r.localAddresses)

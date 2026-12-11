@@ -13,6 +13,14 @@ import (
 )
 
 func (r *autoRedirect) setupIPTables() error {
+	if r.logger != nil && r.tunOptions.DNSModeOrDefault() == DNSModeHijack {
+		for _, rule := range r.tunOptions.DNSHijack {
+			if rule.Network == "tcp" {
+				r.logger.Warn("iptables auto-redirect cannot intercept TCP DNS; queries entering TUN are still handled")
+				break
+			}
+		}
+	}
 	if r.enableIPv4 {
 		err := r.setupIPTablesForFamily(r.iptablesPath)
 		if err != nil {
@@ -34,10 +42,36 @@ func (r *autoRedirect) setupIPTablesForFamily(iptablesPath string) error {
 	tableNameOutput := r.tableName + "-output"
 	tableNamePreRouteing := r.tableName + "-prerouting"
 	redirectPort := r.redirectPort()
+	serviceChain := r.tableName + "-service-dns"
+	serviceDNS := runtime.GOOS == "linux" && (r.tunOptions.AutoRoute || r.serviceDNSAddresses != nil || r.serviceDNSDestinations != nil)
 	// OUTPUT
 	err := r.runShell(iptablesPath, "-t nat -N", tableNameOutput)
 	if err != nil {
 		return err
+	}
+	if runtime.GOOS != "android" {
+		if err = r.runShell(iptablesPath, "-t nat -N", tableNamePreRouteing); err != nil {
+			return err
+		}
+	}
+	outputEntry := tableNameOutput
+	preRoutingEntry := tableNamePreRouteing
+	if serviceDNS {
+		for _, chain := range []string{serviceChain, r.tableName + "-dns-output"} {
+			if err = r.runShell(iptablesPath, "-t nat -N", chain); err != nil {
+				return err
+			}
+		}
+		if err = r.syncIPTablesServiceDNS(iptablesPath); err != nil {
+			return err
+		}
+		outputEntry = r.tableName + "-dns-output"
+		preRoutingEntry = serviceChain
+	}
+	if r.tunOptions.AutoRoute {
+		if err = r.runShell(iptablesPath, "-t nat -A", tableNameOutput, "-m conntrack --ctstate DNAT -j RETURN"); err != nil {
+			return err
+		}
 	}
 	err = r.runShell(iptablesPath, "-t nat -A", tableNameOutput,
 		"-p tcp -o", r.tunOptions.Name,
@@ -45,7 +79,11 @@ func (r *autoRedirect) setupIPTablesForFamily(iptablesPath string) error {
 	if err != nil {
 		return err
 	}
-	err = r.runShell(iptablesPath, "-t nat -I OUTPUT -j", tableNameOutput)
+	outputOperation := "-I"
+	if r.tunOptions.AutoRoute {
+		outputOperation = "-A"
+	}
+	err = r.runShell(iptablesPath, "-t nat", outputOperation, "OUTPUT -j", outputEntry)
 	if err != nil {
 		return err
 	}
@@ -91,9 +129,12 @@ func (r *autoRedirect) setupIPTablesForFamily(iptablesPath string) error {
 		return err
 	}
 	// PREROUTING
-	err = r.runShell(iptablesPath, "-t nat -N", tableNamePreRouteing)
-	if err != nil {
-		return err
+	if r.tunOptions.AutoRoute {
+		err = r.runShell(iptablesPath, "-t nat -A", tableNamePreRouteing,
+			"-m conntrack --ctstate DNAT -j RETURN")
+		if err != nil {
+			return err
+		}
 	}
 	var (
 		routeAddress        []netip.Prefix
@@ -128,63 +169,44 @@ func (r *autoRedirect) setupIPTablesForFamily(iptablesPath string) error {
 			return err
 		}
 	}
-	for _, uid := range r.tunOptions.ExcludeUID {
-		err = r.runShell(iptablesPath, "-t nat -A", tableNamePreRouteing,
-			"-m owner --uid-owner", uid, "-j RETURN")
+	// Forwarded packets have no socket owner. UID policy is applied by the
+	// routing rules before locally generated traffic reaches the OUTPUT redirect.
+
+	if r.tunOptions.AutoRoute {
+		if r.tunOptions.DNSModeOrDefault() == DNSModeHijack && r.interfaceFinder != nil {
+			chain := r.tableName + "-local-dns"
+			if err = r.runShell(iptablesPath, "-t nat -N", chain); err != nil {
+				return err
+			}
+			if err = r.syncIPTablesLocalDNS(iptablesPath, routeAddress); err != nil {
+				return err
+			}
+			if err = r.runShell(iptablesPath, "-t nat -A", tableNamePreRouteing, "-j", chain); err != nil {
+				return err
+			}
+		}
+		err = r.runShell(iptablesPath, "-t nat -A", tableNamePreRouteing, "-m addrtype --dst-type LOCAL -j RETURN")
 		if err != nil {
 			return err
 		}
 	}
 	if r.tunOptions.DNSModeOrDefault() == DNSModeHijack {
-		var dnsServers []netip.Addr
-		if iptablesPath == r.iptablesPath {
-			dnsServers, err = r.tunOptions.Inet4DNSAddress()
-		} else {
-			dnsServers, err = r.tunOptions.Inet6DNSAddress()
-		}
+		rules, err := r.iptablesDNSHijackRules(iptablesPath, routeAddress, nil)
 		if err != nil {
 			return err
 		}
-		if len(dnsServers) > 0 {
-			dnsServer := dnsServers[0]
-			if len(routeAddress) > 0 {
-				for _, address := range routeAddress {
-					err = r.runShell(iptablesPath, "-t nat -A", tableNamePreRouteing,
-						"-d", address.String(), "-p udp --dport 53 -j DNAT --to", dnsServer)
-					if err != nil {
-						return err
-					}
-				}
-			} else if len(r.tunOptions.IncludeInterface) > 0 || len(r.tunOptions.IncludeUID) > 0 {
-				for _, name := range r.tunOptions.IncludeInterface {
-					err = r.runShell(iptablesPath, "-t nat -A", tableNamePreRouteing,
-						"-i", name, "-p udp --dport 53 -j DNAT --to", dnsServer)
-					if err != nil {
-						return err
-					}
-				}
-				for _, uidRange := range r.tunOptions.IncludeUID {
-					for uid := uidRange.Start; uid <= uidRange.End; uid++ {
-						err = r.runShell(iptablesPath, "-t nat -A", tableNamePreRouteing,
-							"-m owner --uid-owner", uid, "-p udp --dport 53 -j DNAT --to", dnsServer)
-						if err != nil {
-							return err
-						}
-					}
-				}
-			} else {
-				err = r.runShell(iptablesPath, "-t nat -A", tableNamePreRouteing,
-					"-p udp --dport 53 -j DNAT --to", dnsServer)
-				if err != nil {
-					return err
-				}
+		for _, rule := range rules {
+			if err = r.runShell(iptablesPath, "-t nat -A", tableNamePreRouteing, rule); err != nil {
+				return err
 			}
 		}
 	}
 
-	err = r.runShell(iptablesPath, "-t nat -A", tableNamePreRouteing, "-m addrtype --dst-type LOCAL -j RETURN")
-	if err != nil {
-		return err
+	if !r.tunOptions.AutoRoute {
+		err = r.runShell(iptablesPath, "-t nat -A", tableNamePreRouteing, "-m addrtype --dst-type LOCAL -j RETURN")
+		if err != nil {
+			return err
+		}
 	}
 
 	if len(routeAddress) > 0 {
@@ -203,15 +225,7 @@ func (r *autoRedirect) setupIPTablesForFamily(iptablesPath string) error {
 				return err
 			}
 		}
-		for _, uidRange := range r.tunOptions.IncludeUID {
-			for uid := uidRange.Start; uid <= uidRange.End; uid++ {
-				err = r.runShell(iptablesPath, "-t nat -A", tableNamePreRouteing,
-					"-m owner --uid-owner", uid, "-p tcp -j REDIRECT --to-ports", redirectPort)
-				if err != nil {
-					return err
-				}
-			}
-		}
+
 	} else {
 		err = r.runShell(iptablesPath, "-t nat -A", tableNamePreRouteing,
 			"-p tcp -j REDIRECT --to-ports", redirectPort)
@@ -219,7 +233,11 @@ func (r *autoRedirect) setupIPTablesForFamily(iptablesPath string) error {
 			return err
 		}
 	}
-	err = r.runShell(iptablesPath, "-t nat -I PREROUTING -j", tableNamePreRouteing)
+	preRoutingOperation := "-I"
+	if r.tunOptions.AutoRoute {
+		preRoutingOperation = "-A"
+	}
+	err = r.runShell(iptablesPath, "-t nat", preRoutingOperation, "PREROUTING -j", preRoutingEntry)
 	if err != nil {
 		return err
 	}
@@ -227,6 +245,7 @@ func (r *autoRedirect) setupIPTablesForFamily(iptablesPath string) error {
 }
 
 func (r *autoRedirect) cleanupIPTables() {
+	r.legacyDNSRules = [2][]string{}
 	if r.enableIPv4 {
 		r.cleanupIPTablesForFamily(r.iptablesPath)
 	}
@@ -241,6 +260,10 @@ func (r *autoRedirect) cleanupIPTablesForFamily(iptablesPath string) {
 	tableNameForward := r.tableName + "-forward"
 	tableNamePreRouteing := r.tableName + "-prerouting"
 
+	outputEntry := r.tableName + "-dns-output"
+	_ = r.runShell(iptablesPath, "-t nat -D OUTPUT -j", outputEntry)
+	_ = r.runShell(iptablesPath, "-t nat -F", outputEntry)
+	_ = r.runShell(iptablesPath, "-t nat -X", outputEntry)
 	_ = r.runShell(iptablesPath, "-t nat -D OUTPUT -j", tableNameOutput)
 	_ = r.runShell(iptablesPath, "-t nat -F", tableNameOutput)
 	_ = r.runShell(iptablesPath, "-t nat -X", tableNameOutput)
@@ -256,9 +279,17 @@ func (r *autoRedirect) cleanupIPTablesForFamily(iptablesPath string) {
 	_ = r.runShell(iptablesPath, "-F", tableNameForward)
 	_ = r.runShell(iptablesPath, "-X", tableNameForward)
 
+	serviceChain := r.tableName + "-service-dns"
+	_ = r.runShell(iptablesPath, "-t nat -D PREROUTING -j", serviceChain)
 	_ = r.runShell(iptablesPath, "-t nat -D PREROUTING -j", tableNamePreRouteing)
+	// Older installations linked prerouting to serviceChain; current ones
+	// link serviceChain to prerouting. Unlink both before deleting either.
+	_ = r.runShell(iptablesPath, "-t nat -F", serviceChain)
 	_ = r.runShell(iptablesPath, "-t nat -F", tableNamePreRouteing)
 	_ = r.runShell(iptablesPath, "-t nat -X", tableNamePreRouteing)
+	_ = r.runShell(iptablesPath, "-t nat -F", r.tableName+"-local-dns")
+	_ = r.runShell(iptablesPath, "-t nat -X", r.tableName+"-local-dns")
+	_ = r.runShell(iptablesPath, "-t nat -X", serviceChain)
 }
 
 func (r *autoRedirect) runShell(commands ...any) error {

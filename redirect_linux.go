@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"sync"
 
 	"github.com/metacubex/nftables"
 	"github.com/metacubex/sing/common"
@@ -20,12 +21,22 @@ import (
 
 type autoRedirect struct {
 	tunOptions             *Options
+	serviceDNSAddresses    func() []netip.Addr
+	serviceDNSDestinations func() []netip.Addr
+	serviceDNSBackends     func() []DNSHijackRule
+	serviceDNSSetIDs       [6]uint32
+	workloadIngressSetID   uint32
+	serviceDNSAccess       sync.Mutex
+	serviceDNSActive       bool
 	ctx                    context.Context
 	handler                Handler
 	logger                 logger.Logger
 	tableName              string
 	networkMonitor         NetworkUpdateMonitor
 	networkListener        *list.Element[NetworkUpdateCallback]
+	legacyDNSAccess        sync.Mutex
+	legacyDNSActive        bool
+	legacyDNSRules         [2][]string
 	interfaceFinder        control.InterfaceFinder
 	localAddresses         []netip.Prefix
 	customRedirectPortFunc func() int
@@ -55,6 +66,11 @@ func NewAutoRedirect(options AutoRedirectOptions) (AutoRedirect, error) {
 		customRedirectPortFunc: options.CustomRedirectPort,
 		routeAddressSet:        options.RouteAddressSet,
 		routeExcludeAddressSet: options.RouteExcludeAddressSet,
+	}
+	if runtime.GOOS == "linux" {
+		r.serviceDNSAddresses = options.ServiceDNSAddresses
+		r.serviceDNSDestinations = options.ServiceDNSDestinations
+		r.serviceDNSBackends = options.ServiceDNSBackends
 	}
 	var err error
 	if runtime.GOOS == "android" {
@@ -139,15 +155,44 @@ func (r *autoRedirect) Start() error {
 	} else {
 		r.cleanupIPTables()
 		err = r.setupIPTables()
+		if err != nil {
+			r.cleanupIPTables()
+			return E.Errors(err, common.Close(common.PtrOrNil(r.redirectServer)))
+		}
+		if runtime.GOOS != "android" && r.tunOptions.AutoRoute && r.networkMonitor != nil &&
+			r.interfaceFinder != nil {
+			r.legacyDNSActive = r.tunOptions.DNSModeOrDefault() == DNSModeHijack
+			r.networkListener = r.networkMonitor.RegisterCallback(func() {
+				r.refreshIPTablesLocalDNS()
+				r.UpdateServiceDNS()
+			})
+			r.refreshIPTablesLocalDNS()
+		}
+	}
+	if err == nil {
+		r.serviceDNSAccess.Lock()
+		r.serviceDNSActive = true
+		r.serviceDNSAccess.Unlock()
+		err = r.syncServiceDNS()
 	}
 	return err
 }
 
 func (r *autoRedirect) Close() error {
+	r.serviceDNSAccess.Lock()
+	r.serviceDNSActive = false
+	r.serviceDNSAccess.Unlock()
 	if r.useNFTables {
 		r.cleanupNFTables()
 	} else {
+		if r.networkListener != nil {
+			r.networkMonitor.UnregisterCallback(r.networkListener)
+			r.networkListener = nil
+		}
+		r.legacyDNSAccess.Lock()
+		r.legacyDNSActive = false
 		r.cleanupIPTables()
+		r.legacyDNSAccess.Unlock()
 	}
 	return common.Close(
 		common.PtrOrNil(r.redirectServer),
