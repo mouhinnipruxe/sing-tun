@@ -1,0 +1,52 @@
+name: Linux network integration
+
+on:
+  pull_request:
+    branches: [meta]
+  push:
+    branches: [meta]
+  workflow_dispatch:
+
+jobs:
+  network:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: sing-tun
+      - uses: actions/checkout@v4
+        with:
+          repository: mouhinnipruxe/mihomo
+          ref: Alpha
+          path: mihomo
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
+        with:
+          go-download-base-url: https://github.com/MetaCubeX/go/releases/download/build
+          go-version: '1.26'
+          cache-dependency-path: |
+            mihomo/go.sum
+            sing-tun/go.sum
+      - name: Install kernel test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y iproute2 iptables nftables conntrack ipvsadm socat curl
+          sudo modprobe nlmon
+          sudo modprobe ip_vs
+          sudo modprobe ip_vs_rr
+      - name: Run required network scenarios
+        run: sudo env PATH="$PATH" GOTOOLCHAIN=local python3 mihomo/scripts/test-linux-network.py "$RUNNER_TEMP/network-evidence"
+      - name: Verify real Registry manifest negotiation
+        run: sudo env PATH="$PATH" python3 mihomo/scripts/test-registry-integration.py "$RUNNER_TEMP/network-evidence/mihomo-linux-$(go env GOARCH)" "$RUNNER_TEMP/registry-evidence"
+      - name: Save test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-network-evidence
+          path: |
+            ${{ runner.temp }}/network-evidence/*.json
+            ${{ runner.temp }}/network-evidence/*.jsonl
+            ${{ runner.temp }}/network-evidence/*.log
+            ${{ runner.temp }}/registry-evidence/*.json
+            ${{ runner.temp }}/registry-evidence/*.log
+          if-no-files-found: error

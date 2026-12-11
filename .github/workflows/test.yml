@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - dev
+      - meta
     paths-ignore:
       - '**.md'
       - '.github/**'
@@ -13,6 +14,7 @@ on:
     branches:
       - main
       - dev
+      - meta
 
 jobs:
   build:
