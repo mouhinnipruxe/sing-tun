@@ -5,6 +5,7 @@ package tun
 import (
 	"errors"
 	"net/netip"
+	"sort"
 
 	"github.com/sagernet/netlink"
 	"go4.org/netipx"
@@ -327,6 +328,30 @@ func (f serviceRoutePlan) prepareProbes() map[string]struct{} {
 	return ingress
 }
 
+func (f serviceRoutePlan) forwardPlan(queue *calicoServiceQueue) serviceForwardPlan {
+	var plan serviceForwardPlan
+	sort.Strings(f.uplinks)
+	for path := range f.routes {
+		var scope *serviceForwardScope
+		switch path.forward {
+		case ciliumReply:
+			scope = &plan[identityForward]
+		case calicoWorkloadProbe:
+			if !queue.running() {
+				continue
+			}
+			scope = &plan[probeForward]
+			scope.queueNumber = queue.number
+			scope.calico = f.calico
+		default:
+			continue
+		}
+		scope.backends = append(scope.backends, path.prefix)
+		scope.uplinks = f.uplinks
+	}
+	return plan
+}
+
 func (t *NativeTun) syncServiceRoutes(i int, next serviceRoutePlan) error {
 	if t.serviceRoutes[i] == nil {
 		t.serviceRoutes[i] = make(map[serviceRoute]bool)
@@ -346,25 +371,8 @@ func (t *NativeTun) syncServiceRoutes(i int, next serviceRoutePlan) error {
 		}
 	}
 	if b != nil && !keepClassifier {
-		var scope serviceForwardScope
-		queue := b.calicoQueue
-		for path := range next.routes {
-			switch {
-			case path.forward == ciliumReply:
-				scope.cilium = true
-			case path.forward == calicoWorkloadProbe && queue.running():
-				scope.calicoWorkloads = true
-				scope.queueNumber = queue.number
-				scope.calico = next.calico
-			default:
-				continue
-			}
-			scope.backends = append(scope.backends, path.prefix)
-		}
-		if len(scope.backends) != 0 {
-			scope.uplinks = next.uplinks
-		}
-		err = errors.Join(err, b.syncServiceForward(i, scope))
+		plan := next.forwardPlan(b.calicoQueue)
+		err = errors.Join(err, b.syncServiceForward(i, plan))
 	}
 	// An unsuccessful replacement leaves the previous classifier in service.
 	for path := range next.routes {

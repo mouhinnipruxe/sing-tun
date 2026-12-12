@@ -10,6 +10,65 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func addCiliumTestGateway(t *testing.T) {
+	t.Helper()
+	runTestIP(t, "link", "add", "cilium_host", "type", "veth", "peer", "name", "cilium_net")
+	runTestIP(t, "addr", "add", "172.28.0.1/30", "dev", "cilium_host")
+	runTestIP(t, "link", "set", "cilium_host", "up")
+	runTestIP(t, "link", "set", "cilium_net", "up")
+	runTestIP(t, "route", "add", "10.86.0.0/24", "via", "172.28.0.2", "dev", "cilium_host")
+}
+
+func TestMixedServiceBackendOwnership(t *testing.T) {
+	for _, backend := range []string{"nftables", "legacy"} {
+		t.Run(backend, func(t *testing.T) {
+			runCalicoIntegration(t, func() {
+				setupForwardingPeers(t, "cali-backend")
+				runTestIP(t, "link", "add", "bpfin.cali", "type", "veth", "peer", "name", "bpfout.cali")
+				addCiliumTestGateway(t)
+				runTestIP(t, "route", "add", "default", "via", "192.0.2.2", "dev", "edge0")
+				pod := netip.MustParsePrefix("10.85.1.27/32")
+				remote := netip.MustParsePrefix("10.86.0.0/24")
+				runTestIP(t, "route", "add", pod.String(), "dev", "cali-backend")
+				n := startTestAutoRoute(t, 0)
+				n.routeAccess.Lock()
+				defer n.routeAccess.Unlock()
+				b := n.dnatBypass
+				require.NotNil(t, b)
+				if backend == "legacy" {
+					useLegacyServiceFirewall(t, b)
+				} else {
+					require.True(t, b.useNFTables)
+				}
+				require.NoError(t, n.refreshServiceRoutes())
+				ready := func(prefix netip.Prefix, action serviceForwardAction) bool {
+					return b.serviceClassifierReady(0, serviceRoute{prefix: prefix, forward: action})
+				}
+				require.True(t, ready(pod, calicoWorkloadProbe))
+				require.True(t, ready(remote, ciliumReply))
+				require.False(t, ready(pod, ciliumReply), "the Calico pod has no Cilium gateway route")
+				require.False(t, ready(remote, calicoWorkloadProbe), "the Cilium subnet has no Calico workload device")
+				require.True(t, b.calicoQueue.scopes[0].hasBackend(pod.Addr()))
+				require.False(t, b.calicoQueue.scopes[0].hasBackend(netip.MustParseAddr("10.86.0.42")))
+
+				runTestIP(t, "route", "del", pod.String())
+				require.NoError(t, n.refreshServiceRoutes())
+				require.Nil(t, b.calicoQueue)
+				require.True(t, ready(remote, ciliumReply))
+				runTestIP(t, "route", "add", pod.String(), "dev", "cali-backend")
+				require.NoError(t, n.refreshServiceRoutes())
+				runTestIP(t, "route", "del", remote.String())
+				require.NoError(t, n.refreshServiceRoutes())
+				require.True(t, ready(pod, calicoWorkloadProbe))
+				require.False(t, ready(remote, ciliumReply))
+				runTestIP(t, "route", "del", pod.String())
+				require.NoError(t, n.refreshServiceRoutes())
+				require.Nil(t, b.calicoQueue)
+			})
+		})
+	}
+}
+
 func TestNetworkInterfaceRoles(t *testing.T) {
 	runCalicoIntegration(t, func() {
 		for _, bridge := range []string{"docker0", "br-custom", "cni0"} {

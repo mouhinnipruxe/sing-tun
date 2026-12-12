@@ -280,10 +280,11 @@ func testCalicoQueueDuringXTablesUpdate(t *testing.T, n *NativeTun, send func())
 	require.NoError(t, unix.Flock(int(lock.Fd()), unix.LOCK_EX))
 	n.routeAccess.Lock()
 	b.iptablesPath = wrapper
-	scope := b.forwardScopes[0]
+	plan := b.forwardPlans[0]
+	scope := &plan[probeForward]
 	scope.backends = append(append([]netip.Prefix(nil), scope.backends...), netip.MustParsePrefix("198.18.1.1/32"))
 	done := make(chan error, 1)
-	go func() { done <- b.syncServiceForward(0, scope) }()
+	go func() { done <- b.syncServiceForward(0, plan) }()
 	defer func() {
 		err := unix.Flock(int(lock.Fd()), unix.LOCK_UN)
 		syncErr := <-done

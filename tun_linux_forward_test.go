@@ -74,6 +74,9 @@ func TestAutoRoutePreservesForwardedServiceReply(t *testing.T) {
 		t.Run(backend, func(t *testing.T) {
 			runCalicoIntegration(t, func() { checkForwardedService(t, backend, 0, "") })
 		})
+		t.Run(backend+"-mixed", func(t *testing.T) {
+			runCalicoIntegration(t, func() { checkForwardedService(t, backend, 0, "mixed") })
+		})
 		t.Run(backend+"-preexisting-connmark", func(t *testing.T) {
 			runCalicoIntegration(t, func() { checkForwardedService(t, backend, 0, "preexisting-connmark") })
 		})
@@ -93,9 +96,21 @@ func checkForwardedService(t *testing.T, backend string, outputMark uint32, mode
 	gateways := []string{"192.0.2.1/24", "198.51.100.1/24"}
 	peers := []string{"192.0.2.2/24", "198.51.100.2/24"}
 	names := []string{fmt.Sprintf("st-client-%d", os.Getpid()), fmt.Sprintf("st-pod-%d", os.Getpid())}
-	if backend == "cali-backend" {
+	if backend == "cali-backend" || mode == "mixed" {
 		runTestIP(t, "link", "add", "bpfin.cali", "type", "veth", "peer", "name", "bpfout.cali")
 		t.Cleanup(func() { _ = exec.Command("ip", "link", "del", "bpfin.cali").Run() })
+	}
+	if mode == "mixed" {
+		// Exercise the same echo and outbound packets in the presence of an
+		// unrelated backend handled by the other classifier.
+		if backend == "cali-backend" {
+			addCiliumTestGateway(t)
+		} else {
+			runTestIP(t, "link", "add", "cali-other", "type", "veth", "peer", "name", "peer-other")
+			runTestIP(t, "link", "set", "cali-other", "up")
+			runTestIP(t, "link", "set", "peer-other", "up")
+			runTestIP(t, "route", "add", "10.86.0.27/32", "dev", "cali-other")
+		}
 	}
 	for i, ns := range names {
 		ns := ns
@@ -181,6 +196,13 @@ func checkForwardedService(t *testing.T, backend string, outputMark uint32, mode
 	_, err = nft.ListTableOfFamily(n.dnatBypass.tableName, nftables.TableFamilyINet)
 	require.NoError(t, err)
 	checkTraffic := func() {
+		if mode == "mixed" {
+			n.routeAccess.Lock()
+			probe := n.dnatBypass.calicoClassifierReady(0)
+			identity := len(n.dnatBypass.forwardPlans[0][identityForward].backends) != 0
+			n.routeAccess.Unlock()
+			require.True(t, probe && identity, "both classifiers must be active during the packet replay")
+		}
 		if backend == "cali-backend" {
 			for _, port := range []string{"53", "18888"} {
 				probe := exec.Command("ip", "route", "get", "10.85.1.27", "from", "192.0.2.2", "iif", "edge0", "mark", "0", "ipproto", "udp", "sport", "49152", "dport", port)

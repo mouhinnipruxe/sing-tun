@@ -86,7 +86,7 @@ func TestCalicoQueueRefreshesUplinkAddresses(t *testing.T) {
 		snapshot := func() *calicoTopology {
 			n.routeAccess.Lock()
 			defer n.routeAccess.Unlock()
-			return n.dnatBypass.forwardScopes[0].calico
+			return n.dnatBypass.forwardPlans[0][probeForward].calico
 		}
 		old := snapshot()
 		require.NotNil(t, old)

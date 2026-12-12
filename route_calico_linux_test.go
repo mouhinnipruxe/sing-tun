@@ -155,7 +155,7 @@ func TestCalicoConntrackABIReplay(t *testing.T) {
 				uplink, err := net.InterfaceByName("edge0")
 				require.NoError(t, err)
 				flow := calicoServiceFlow{source: source, destination: destination, sourcePort: 18888, destinationPort: 18889, protocol: unix.IPPROTO_UDP, input: uint32(workload.Index)}
-				scope := serviceForwardScope{backends: []netip.Prefix{netip.PrefixFrom(source, source.BitLen())}, uplinks: []string{"edge0"}, calicoWorkloads: true}
+				scope := serviceForwardScope{backends: []netip.Prefix{netip.PrefixFrom(source, source.BitLen())}, uplinks: []string{"edge0"}}
 				key := calicoTestKey(source, destination, 18888, 18889)
 				path := "/sys/fs/bpf/tc/globals/" + mapName
 				// Size, type and map name must all be checked before decoding a map.

@@ -48,7 +48,7 @@ type autoRouteDNATBypass struct {
 	ipvsOutput    [2][]serviceDNSBackend
 	ipvsActive    [2]bool
 	dnsRules      [2][]*netlink.Rule
-	forwardScopes [2]serviceForwardScope
+	forwardPlans  [2]serviceForwardPlan
 	calicoQueue   *calicoServiceQueue
 	serviceEvents chan<- struct{}
 }
@@ -204,7 +204,7 @@ func (b *autoRouteDNATBypass) cleanupBase() error {
 	if err == nil {
 		b.ipvsOutput = [2][]serviceDNSBackend{}
 		b.ipvsActive = [2]bool{}
-		b.forwardScopes = [2]serviceForwardScope{}
+		b.forwardPlans = [2]serviceForwardPlan{}
 		b.localDNAT = [2][]netip.Prefix{}
 	}
 	return err

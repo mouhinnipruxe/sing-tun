@@ -76,7 +76,7 @@ func newCalicoServiceQueue(b *autoRouteDNATBypass) (*calicoServiceQueue, error) 
 		number:  uint16(b.options.IPRoute2TableIndex),
 		done:    make(chan struct{}),
 		bypass:  b,
-		scopes:  b.forwardScopes,
+		scopes:  [2]serviceForwardScope{b.forwardPlans[0][probeForward], b.forwardPlans[1][probeForward]},
 		ctCache: [2]calicoConntrackCache{{fd: -1}, {fd: -1}},
 	}
 	handle := map[int]*nl.SocketHandle{unix.NETLINK_NETFILTER: {Socket: socket}}
