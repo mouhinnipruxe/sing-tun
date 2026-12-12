@@ -86,10 +86,13 @@ type Options struct {
 	MTU                                   uint32
 	GSO                                   bool
 	AutoRoute                             bool
+	AutoRouteLocalOnly                    bool
+	ServiceDNSChanged                     func()
 	Inet4Gateway                          netip.Addr
 	Inet6Gateway                          netip.Addr
 	DNSMode                               string
 	DNSServers                            []netip.Addr
+	DNSHijack                             []DNSHijackRule
 	IPRoute2TableIndex                    int
 	IPRoute2RuleIndex                     int
 	IPRoute2AutoRedirectFallbackRuleIndex int

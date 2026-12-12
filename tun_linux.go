@@ -29,24 +29,41 @@ import (
 var _ LinuxTUN = (*NativeTun)(nil)
 
 type NativeTun struct {
-	tunFd             int
-	tunFile           *os.File
-	interfaceCallback *list.Element[DefaultInterfaceUpdateCallback]
-	options           Options
-	ruleIndex6        []int
-	readAccess        sync.Mutex
-	writeAccess       sync.Mutex
-	vnetHdr           bool
-	writeBuffer       []byte
-	gsoToWrite        []int
-	tcpGROTable       *tcpGROTable
-	udpGroAccess      sync.Mutex
-	udpGROTable       *udpGROTable
-	gro               groDisablementFlags
-	txChecksumOffload bool
+	tunFd                int
+	tunFile              *os.File
+	interfaceCallback    *list.Element[DefaultInterfaceUpdateCallback]
+	resolvedDNSPath      string
+	options              Options
+	routeAccess          sync.Mutex
+	dnatBypass           *autoRouteDNATBypass
+	ipvsDNSBypass        *autoRouteIPVSDNSBypass
+	serviceRoutes        [2]map[serviceRoute]bool
+	forwardPriority      [2]int
+	localIngressPriority [2]int
+	ipvsDNSPending       map[ipvsDNSDestination]bool
+	ruleIndex6           []int
+	readAccess           sync.Mutex
+	writeAccess          sync.Mutex
+	vnetHdr              bool
+	writeBuffer          []byte
+	gsoToWrite           []int
+	tcpGROTable          *tcpGROTable
+	udpGroAccess         sync.Mutex
+	udpGROTable          *udpGROTable
+	gro                  groDisablementFlags
+	txChecksumOffload    bool
 }
 
 func New(options Options) (Tun, error) {
+	if options.AutoRoute && options.AutoRedirectMarkMode {
+		outputMark := options.AutoRedirectOutputMark
+		if outputMark == 0 {
+			outputMark = DefaultAutoRedirectOutputMark
+		}
+		if options.AutoRedirectInputMark == outputMark {
+			return nil, E.New("auto redirect input and output marks must be different")
+		}
+	}
 	var nativeTun *NativeTun
 	if options.FileDescriptor == 0 {
 		tunFd, err := open(options.Name, options.GSO)
@@ -64,7 +81,7 @@ func New(options Options) (Tun, error) {
 		}
 		err = nativeTun.configure(tunLink)
 		if err != nil {
-			return nil, E.Errors(err, unix.Close(tunFd))
+			return nil, E.Errors(err, nativeTun.tunFile.Close())
 		}
 	} else {
 		nativeTun = &NativeTun{
@@ -390,33 +407,75 @@ func (t *NativeTun) configure(tunLink netlink.Link) error {
 		}
 	}
 
+	if t.options.AutoRoute && runtime.GOOS != "android" {
+		t.enableAutoRouteDNATBypass(prepareAutoRouteDNATBypass)
+		t.enableAutoRouteIPVSDNSBypass(ipvsTablePath)
+	}
+
 	err = t.setRoute(tunLink)
 	if err != nil {
 		_ = t.unsetRoute0(tunLink)
-		return err
+		return E.Errors(err, common.Close(common.PtrOrNil(t.dnatBypass)))
 	}
 
 	err = t.unsetRules()
 	if err != nil {
-		return E.Cause(err, "cleanup rules")
+		return E.Errors(E.Cause(err, "cleanup rules"), t.unsetRoute0(tunLink), common.Close(common.PtrOrNil(t.dnatBypass)))
 	}
-	err = t.setRules()
+	if t.dnatBypass != nil {
+		// Install the local DNS lookups before the general DNAT bypass at
+		// the same priority. Forwarded port replies keep the general rule.
+		t.dnatBypass.startDNS()
+	}
+	err = setRules(t.rules())
 	if err != nil {
-		_ = t.unsetRules()
-		return err
+		return E.Errors(err, t.rollbackAutoRoute(tunLink))
 	}
 
 	if t.options.DNSModeOrDefault() != DNSModeDisabled {
 		err = t.setSearchDomainForSystemdResolved()
 		if err != nil {
-			return E.Cause(err, "set search domain")
+			var writeErr resolvedDNSWriteError
+			if errors.As(err, &writeErr) {
+				if t.options.Logger != nil {
+					t.options.Logger.Error(E.Cause(err, "set search domain"))
+				}
+			} else {
+				return E.Errors(E.Cause(err, "set search domain"), t.rollbackAutoRoute(tunLink))
+			}
 		}
+	}
+	if t.ipvsDNSBypass != nil {
+		t.refreshIPVSDNSBypass()
+		if err = t.ipvsDNSBypass.Start(t.refreshIPVSDNSBypass); err != nil {
+			return E.Errors(err, t.rollbackAutoRoute(tunLink))
+		}
+		// Cover changes between the initial snapshot and event subscription.
+		t.refreshIPVSDNSBypass()
 	}
 
 	if t.options.AutoRoute && runtime.GOOS == "android" {
 		t.interfaceCallback = t.options.InterfaceMonitor.RegisterCallback(t.routeUpdate)
 	}
 	return nil
+}
+
+func (t *NativeTun) rollbackAutoRoute(tunLink netlink.Link) error {
+	return E.Errors(t.unsetSearchDomainForSystemdResolved(), t.removeCalicoProbeRules(), t.removeServiceDNSPolicies(), common.Close(common.PtrOrNil(t.dnatBypass)), t.unsetRules(), t.unsetRoute0(tunLink))
+}
+
+func (t *NativeTun) removeCalicoProbeRules() error {
+	return errors.Join(t.removeCalicoFamilyProbeRules(0), t.removeCalicoFamilyProbeRules(1))
+}
+
+func (t *NativeTun) removeCalicoFamilyProbeRules(i int) error {
+	var err error
+	for path := range t.serviceRoutes[i] {
+		if path.isCalicoProbe() {
+			err = errors.Join(err, t.removeServiceRoute(path))
+		}
+	}
+	return err
 }
 
 func (t *NativeTun) enableGSO() error {
@@ -443,14 +502,17 @@ func (t *NativeTun) enableGSO() error {
 }
 
 func (t *NativeTun) Close() error {
+	if t.ipvsDNSBypass != nil {
+		t.ipvsDNSBypass.Close()
+	}
 	if t.interfaceCallback != nil {
 		t.options.InterfaceMonitor.UnregisterCallback(t.interfaceCallback)
 	}
-	if t.options.DNSModeOrDefault() != DNSModeDisabled {
-		t.unsetSearchDomainForSystemdResolved()
-	}
+	t.routeAccess.Lock()
+	defer t.routeAccess.Unlock()
+	err := E.Errors(t.unsetSearchDomainForSystemdResolved(), t.removeCalicoProbeRules(), t.removeServiceDNSPolicies())
 	t.unsetAddresses()
-	return E.Errors(t.unsetRoute(), t.unsetRules(), common.Close(common.PtrOrNil(t.tunFile)))
+	return E.Errors(err, common.Close(common.PtrOrNil(t.dnatBypass)), t.unsetRules(), t.unsetRoute(), common.Close(common.PtrOrNil(t.tunFile)))
 }
 
 func (t *NativeTun) TXChecksumOffload() bool {
@@ -503,6 +565,22 @@ func (t *NativeTun) nextIndex6() int {
 	return minIndex
 }
 
+// Keep the first two priorities in the owned range for the TUN DNS listener
+// and the upstream resolvers. Startup can then reclaim both after a crash.
+func (o *Options) autoRoutePolicyStart() int {
+	if runtime.GOOS == "linux" {
+		return o.IPRoute2RuleIndex + 2
+	}
+	return o.IPRoute2RuleIndex
+}
+
+func (o *Options) autoRouteBypassPriority() int {
+	if o.AutoRedirectMarkMode {
+		return o.autoRoutePolicyStart() + 2
+	}
+	return o.IPRoute2RuleIndex + 10
+}
+
 func (t *NativeTun) rules() []*netlink.Rule {
 	if !t.options.AutoRoute {
 		if len(t.options.Inet6Address) > 0 {
@@ -534,9 +612,9 @@ func (t *NativeTun) rules() []*netlink.Rule {
 	var it *netlink.Rule
 
 	excludeRanges := t.options.ExcludedRanges()
+	dnatBypassMarkMask := int(t.options.autoRouteDNATBypassMask())
 
-	ruleStart := t.options.IPRoute2RuleIndex
-	priority := ruleStart
+	priority := t.options.autoRoutePolicyStart()
 	priority6 := priority
 
 	if t.options.AutoRedirectMarkMode {
@@ -544,8 +622,12 @@ func (t *NativeTun) rules() []*netlink.Rule {
 			it = netlink.NewRule()
 			it.Priority = priority
 			it.Mark = t.options.AutoRedirectOutputMark
+			if t.dnatBypass != nil {
+				it.Mark = t.options.autoRouteDNATBypassMark()
+				it.Mask = dnatBypassMarkMask
+			}
 			it.MarkSet = true
-			it.Goto = priority + 2
+			it.Goto = t.options.autoRouteBypassPriority()
 			it.Family = unix.AF_INET
 			rules = append(rules, it)
 			priority++
@@ -568,8 +650,12 @@ func (t *NativeTun) rules() []*netlink.Rule {
 			it = netlink.NewRule()
 			it.Priority = priority6
 			it.Mark = t.options.AutoRedirectOutputMark
+			if t.dnatBypass != nil {
+				it.Mark = t.options.autoRouteDNATBypassMark()
+				it.Mask = dnatBypassMarkMask
+			}
 			it.MarkSet = true
-			it.Goto = priority6 + 2
+			it.Goto = t.options.autoRouteBypassPriority()
 			it.Family = unix.AF_INET6
 			rules = append(rules, it)
 			priority6++
@@ -607,7 +693,63 @@ func (t *NativeTun) rules() []*netlink.Rule {
 		return rules
 	}
 
-	nopPriority := ruleStart + 10
+	nopPriority := t.options.autoRouteBypassPriority()
+	if t.dnatBypass != nil {
+		if p4 {
+			it = netlink.NewRule()
+			it.Priority = priority
+			it.Mark = t.options.autoRouteDNATBypassMark()
+			it.Mask = dnatBypassMarkMask
+			it.MarkSet = true
+			it.Goto = nopPriority
+			it.Family = unix.AF_INET
+			rules = append(rules, it)
+			rules = append(rules, t.translatedDNSLookupRule(unix.AF_INET, priority))
+			// Source validation swaps the ports. If the lookup still
+			// targets port 53, resume the ordinary routing policy
+			// before the reverse lookup can use the system default.
+			forward := t.translatedDNSLookupRule(unix.AF_INET, priority)
+			forward.Table = -1
+			forward.SuppressPrefixlen = -1
+			forward.Goto = priority + 1
+			reverse := t.translatedDNSLookupRule(unix.AF_INET, priority)
+			reverse.Sport, reverse.Dport = reverse.Dport, nil
+			reverse.SuppressPrefixlen = -1
+			rules = append(rules, forward, reverse)
+			priority++
+		}
+		if p6 {
+			it = netlink.NewRule()
+			it.Priority = priority6
+			it.Mark = t.options.autoRouteDNATBypassMark()
+			it.Mask = dnatBypassMarkMask
+			it.MarkSet = true
+			it.Goto = nopPriority
+			it.Family = unix.AF_INET6
+			rules = append(rules, it)
+			rules = append(rules, t.translatedDNSLookupRule(unix.AF_INET6, priority6))
+			priority6++
+		}
+	}
+	if t.ipvsDNSBypass != nil {
+		for _, destination := range t.ipvsDNSBypass.Destinations() {
+			rules = append(rules, t.ipvsDNSRules(destination)...)
+		}
+		// Keep later policy priorities stable while IPVS backends change.
+		if p4 {
+			// The translated-DNS forward lookup jumps here even when there
+			// are no IPVS destinations and no other rule at this priority.
+			if t.dnatBypass != nil {
+				it = netlink.NewRule()
+				it.Priority, it.Family = priority, unix.AF_INET
+				rules = append(rules, it)
+			}
+			priority++
+		}
+		if p6 {
+			priority6++
+		}
+	}
 	for _, excludePort := range t.options.ExcludeSrcPort {
 		if p4 {
 			it = netlink.NewRule()
@@ -671,59 +813,30 @@ func (t *NativeTun) rules() []*netlink.Rule {
 		}
 	}
 	if len(t.options.IncludeInterface) > 0 {
-		matchPriority := priority + 2
-		matchPriority6 := priority6 + 2
-		for _, includeInterface := range t.options.IncludeInterface {
-			if p4 {
-				it = netlink.NewRule()
-				it.Priority = priority
-				it.IifName = includeInterface
-				it.Goto = matchPriority
-				it.Family = unix.AF_INET
-				rules = append(rules, it)
+		include := func(family, first int) int {
+			skip, resume, next := first+1, first+2, first+3
+			if runtime.GOOS == "linux" {
+				// Equal-priority rules run in insertion order. Match first,
+				// then skip unmatched ingress. Resume before ordinary lookups.
+				skip, resume, next = first, first+1, first+1
 			}
-			if p6 {
-				it = netlink.NewRule()
-				it.Priority = priority6
-				it.IifName = includeInterface
-				it.Goto = matchPriority6
-				it.Family = unix.AF_INET6
-				rules = append(rules, it)
+			for _, name := range t.options.IncludeInterface {
+				rule := netlink.NewRule()
+				rule.Family, rule.Priority, rule.IifName, rule.Goto = family, first, name, resume
+				rules = append(rules, rule)
 			}
+			unmatched := netlink.NewRule()
+			unmatched.Family, unmatched.Priority, unmatched.Goto = family, skip, nopPriority
+			allowed := netlink.NewRule()
+			allowed.Family, allowed.Priority = family, resume
+			rules = append(rules, unmatched, allowed)
+			return next
 		}
 		if p4 {
-			priority++
+			priority = include(unix.AF_INET, priority)
 		}
 		if p6 {
-			priority6++
-		}
-		if p4 {
-			it = netlink.NewRule()
-			it.Priority = priority
-			it.Family = unix.AF_INET
-			it.Goto = nopPriority
-			rules = append(rules, it)
-			priority++
-
-			it = netlink.NewRule()
-			it.Priority = matchPriority
-			it.Family = unix.AF_INET
-			rules = append(rules, it)
-			priority++
-		}
-		if p6 {
-			it = netlink.NewRule()
-			it.Priority = priority6
-			it.Family = unix.AF_INET6
-			it.Goto = nopPriority
-			rules = append(rules, it)
-			priority6++
-
-			it = netlink.NewRule()
-			it.Priority = matchPriority6
-			it.Family = unix.AF_INET6
-			rules = append(rules, it)
-			priority6++
+			priority6 = include(unix.AF_INET6, priority6)
 		}
 	} else if len(t.options.ExcludeInterface) > 0 {
 		for _, excludeInterface := range t.options.ExcludeInterface {
@@ -835,6 +948,7 @@ func (t *NativeTun) rules() []*netlink.Rule {
 			rules = append(rules, it)
 		}
 	}
+	t.forwardPriority = [2]int{priority, priority6}
 	if p4 {
 		it = netlink.NewRule()
 		it.Priority = priority
@@ -849,6 +963,12 @@ func (t *NativeTun) rules() []*netlink.Rule {
 		it.Invert = true
 		it.IifName = "lo"
 		it.Table = t.options.IPRoute2TableIndex
+		t.localIngressPriority[0] = priority
+		if t.options.AutoRouteLocalOnly {
+			it.Priority++
+			it.Table = -1
+			it.Goto = nopPriority
+		}
 		it.Family = unix.AF_INET
 		rules = append(rules, it)
 
@@ -858,6 +978,21 @@ func (t *NativeTun) rules() []*netlink.Rule {
 		it.Src = netip.PrefixFrom(netip.IPv4Unspecified(), 32)
 		it.Table = t.options.IPRoute2TableIndex
 		it.Family = unix.AF_INET
+		if runtime.GOOS == "linux" {
+			// An IPv4 RTM_GETROUTE without transport fields looks like UDP
+			// with zero ports. Keep that query on the system gateway while
+			// routing real sockets through TUN. Linux rejects 65535 as a
+			// rule range endpoint, so match either populated port.
+			udp := *it
+			udp.IPProto = unix.IPPROTO_UDP
+			destination := udp
+			destination.Dport = netlink.NewRulePortRange(1, 65534)
+			source := udp
+			source.Sport = netlink.NewRulePortRange(1, 65534)
+			udp.Table = -1
+			udp.Goto = nopPriority
+			rules = append(rules, &destination, &source, &udp)
+		}
 		rules = append(rules, it)
 
 		for _, address := range t.options.Inet4Address {
@@ -910,6 +1045,12 @@ func (t *NativeTun) rules() []*netlink.Rule {
 		it = netlink.NewRule()
 		it.Priority = priority6
 		it.Table = t.options.IPRoute2TableIndex
+		t.localIngressPriority[1] = priority6
+		if t.options.AutoRouteLocalOnly {
+			it.Priority++
+			it.Table = -1
+			it.Goto = nopPriority
+		}
 		it.Family = unix.AF_INET6
 		rules = append(rules, it)
 		// priority6++
@@ -943,9 +1084,9 @@ func (t *NativeTun) setRoute(tunLink netlink.Link) error {
 	return nil
 }
 
-func (t *NativeTun) setRules() error {
-	for i, rule := range t.rules() {
-		err := netlink.RuleAdd(rule)
+func setRules(rules []*netlink.Rule) error {
+	for i, rule := range rules {
+		err := addAutoRouteRule(rule)
 		if err != nil {
 			if rule.Type == unix.FR_ACT_UNREACHABLE && errors.Is(err, unix.EAFNOSUPPORT) {
 				socketFd, socketErr := unix.Socket(rule.Family, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
@@ -955,7 +1096,7 @@ func (t *NativeTun) setRules() error {
 					continue
 				}
 			}
-			return E.Cause(err, "add rule ", i, "/", len(t.rules()))
+			return E.Cause(err, "add rule ", i, "/", len(rules))
 		}
 	}
 	return nil
@@ -1038,14 +1179,18 @@ func (t *NativeTun) unsetAddresses() {
 }
 
 func (t *NativeTun) resetRules() error {
-	t.unsetRules()
-	return t.setRules()
+	if err := t.unsetRules(); err != nil {
+		return err
+	}
+	return setRules(t.rules())
 }
 
 func (t *NativeTun) routeUpdate(_ *control.Interface, flags int) {
 	if flags&FlagAndroidVPNUpdate == 0 {
 		return
 	}
+	t.routeAccess.Lock()
+	defer t.routeAccess.Unlock()
 	err := t.resetRules()
 	if err != nil {
 		if t.options.Logger != nil {
@@ -1054,38 +1199,57 @@ func (t *NativeTun) routeUpdate(_ *control.Interface, flags int) {
 	}
 }
 
+type resolvedDNSWriteError struct {
+	err error
+}
+
+func (e resolvedDNSWriteError) Error() string {
+	return e.err.Error()
+}
+
+func (e resolvedDNSWriteError) Unwrap() error {
+	return e.err
+}
+
 func (t *NativeTun) setSearchDomainForSystemdResolved() error {
 	ctlPath, err := exec.LookPath("resolvectl")
 	if err != nil {
+		return nil
+	}
+	if err = shell.Exec(ctlPath, "status").Run(); err != nil {
 		return nil
 	}
 	dnsServer, err := t.options.DNSServerAddress()
 	if err != nil {
 		return err
 	}
-	go func() {
-		commands := [][]string{
-			{"domain", t.options.Name, "~."},
-			{"default-route", t.options.Name, "true"},
-			append([]string{"dns", t.options.Name}, common.Map(dnsServer, netip.Addr.String)...),
-		}
-		for _, args := range commands {
-			output, err := shell.Exec(ctlPath, args...).Read()
-			if err != nil && t.options.Logger != nil {
-				t.options.Logger.Error(E.Extend(E.Cause(err, "set DNS configuration for interface: ", t.options.Name), output))
+	commands := [][]string{
+		{"domain", t.options.Name, "~."},
+		{"default-route", t.options.Name, "true"},
+		append([]string{"dns", t.options.Name}, common.Map(dnsServer, netip.Addr.String)...),
+	}
+	for _, args := range commands {
+		output, err := shell.Exec(ctlPath, args...).Read()
+		if err != nil {
+			writeErr := E.Extend(E.Cause(err, "set DNS configuration for interface: ", t.options.Name), output)
+			if revertErr := t.unsetSearchDomainForSystemdResolved(); revertErr != nil {
+				return E.Errors(writeErr, revertErr)
 			}
+			return resolvedDNSWriteError{err: writeErr}
 		}
-	}()
+		t.resolvedDNSPath = ctlPath
+	}
 	return nil
 }
 
-func (t *NativeTun) unsetSearchDomainForSystemdResolved() {
-	ctlPath, err := exec.LookPath("resolvectl")
+func (t *NativeTun) unsetSearchDomainForSystemdResolved() error {
+	if t.resolvedDNSPath == "" {
+		return nil
+	}
+	output, err := shell.Exec(t.resolvedDNSPath, "revert", t.options.Name).Read()
 	if err != nil {
-		return
+		return E.Extend(E.Cause(err, "revert DNS configuration for interface: ", t.options.Name), output)
 	}
-	_ = shell.Exec(ctlPath, "revert", t.options.Name).Run()
-	if t.options.Logger != nil {
-		t.options.Logger.Debug("cleaned up DNS configuration for interface: ", t.options.Name)
-	}
+	t.resolvedDNSPath = ""
+	return nil
 }
