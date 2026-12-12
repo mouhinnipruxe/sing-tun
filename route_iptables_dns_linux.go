@@ -14,7 +14,7 @@ import (
 
 // Follow only DNS virtual services, so unrelated DNAT listeners and stale
 // endpoint chains cannot cause ordinary workloads to bypass DNS hijacking.
-func parseIPTablesServiceDNS(rules string) ipvsSnapshot {
+func parseIPTablesServiceDNS(rules string) dnsSourceSnapshot {
 	type rule struct{ jump, address, protocol, port, endpoint string }
 	chains := make(map[string][]rule)
 	for _, line := range strings.Split(rules, "\n") {
@@ -55,9 +55,9 @@ func parseIPTablesServiceDNS(rules string) ipvsSnapshot {
 		}
 		chains[fields[1]] = append(chains[fields[1]], r)
 	}
-	var snapshot ipvsSnapshot
+	var snapshot dnsSourceSnapshot
 	services := make(map[netip.Addr]bool)
-	destinations := make(map[ipvsDNSDestination]struct{})
+	destinations := make(map[serviceDNSBackend]struct{})
 	for _, entry := range chains["KUBE-SERVICES"] {
 		if entry.port != "53" || (entry.protocol != "tcp" && entry.protocol != "udp") || !strings.HasPrefix(entry.jump, "KUBE-SVC-") {
 			continue
@@ -87,7 +87,7 @@ func parseIPTablesServiceDNS(rules string) ipvsSnapshot {
 					endpoint, err := netip.ParseAddrPort(r.endpoint)
 					if err == nil && endpoint.Port() != 0 && endpoint.Addr().Is6() == prefix.Addr().Is6() {
 						services[prefix.Addr()] = true
-						destinations[ipvsDNSDestination{protocol: protocol, endpoint: endpoint}] = struct{}{}
+						destinations[serviceDNSBackend{protocol: protocol, endpoint: endpoint}] = struct{}{}
 					}
 				} else if strings.HasPrefix(r.jump, "KUBE-SVC-") || strings.HasPrefix(r.jump, "KUBE-SVL-") || strings.HasPrefix(r.jump, "KUBE-SEP-") {
 					pending = append(pending, r.jump)
@@ -99,18 +99,18 @@ func parseIPTablesServiceDNS(rules string) ipvsSnapshot {
 		snapshot.services = append(snapshot.services, address)
 	}
 	sort.Slice(snapshot.services, func(i, j int) bool { return snapshot.services[i].Less(snapshot.services[j]) })
-	snapshot.destinations = sortedIPVSDNSDestinations(destinations)
+	snapshot.destinations = sortedServiceDNSBackends(destinations)
 	return snapshot
 }
 
-func readIPTablesServiceDNSFamily(name string) (ipvsSnapshot, error) {
+func readIPTablesServiceDNSFamily(name string) (dnsSourceSnapshot, error) {
 	path, err := exec.LookPath(name)
 	if err != nil {
-		return ipvsSnapshot{}, E.Cause(err, "find DNS topology reader ", name)
+		return dnsSourceSnapshot{}, E.Cause(err, "find DNS topology reader ", name)
 	}
 	output, err := exec.Command(path, "-t", "nat").CombinedOutput()
 	if err != nil {
-		return ipvsSnapshot{}, E.Extend(err, name+": "+string(output))
+		return dnsSourceSnapshot{}, E.Extend(err, name+": "+string(output))
 	}
 	return parseIPTablesServiceDNS(string(output)), nil
 }

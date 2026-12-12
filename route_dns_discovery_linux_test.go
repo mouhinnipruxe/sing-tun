@@ -27,10 +27,10 @@ func TestDNSDiscoveryKeepsSuccessfulSources(t *testing.T) {
 			require.NoError(t, runIPTables("iptables", "-t", "nat", "-A", "KUBE-SEP-DNS", "-p", "udp", "-j", "DNAT", "--to-destination", address))
 		}
 		setBackend("10.85.1.27:53")
-		b := &autoRouteIPVSDNSBypass{path: ipvsTablePath}
+		b := &routeMonitor{path: ipvsTablePath}
 		snapshot, err := b.LoadSnapshot()
 		require.NoError(t, err)
-		require.Contains(t, snapshot.destinations, ipvsDNSDestination{protocol: unix.IPPROTO_UDP, endpoint: netip.MustParseAddrPort("10.85.1.27:53")})
+		require.Contains(t, snapshot.destinations, serviceDNSBackend{protocol: unix.IPPROTO_UDP, endpoint: netip.MustParseAddrPort("10.85.1.27:53")})
 
 		dir := t.TempDir()
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "ip6tables-save"), []byte("#!/bin/sh\necho 'IPv6 NAT unavailable' >&2\nexit 3\n"), 0700))
@@ -39,7 +39,7 @@ func TestDNSDiscoveryKeepsSuccessfulSources(t *testing.T) {
 		snapshot, err = b.LoadSnapshot()
 		require.ErrorContains(t, err, "IPv6 NAT unavailable")
 		require.Empty(t, snapshot.ipvs.destinations, "iptables endpoints must not install IPVS-specific routing")
-		require.Equal(t, []ipvsDNSDestination{{protocol: unix.IPPROTO_UDP, endpoint: netip.MustParseAddrPort("10.85.1.28:5353")}}, snapshot.destinations, "a failed IPv6 reader must not discard a successful IPv4 update")
+		require.Equal(t, []serviceDNSBackend{{protocol: unix.IPPROTO_UDP, endpoint: netip.MustParseAddrPort("10.85.1.28:5353")}}, snapshot.destinations, "a failed IPv6 reader must not discard a successful IPv4 update")
 
 		require.NoError(t, runIPTables("iptables", "-t", "nat", "-F", "KUBE-SERVICES"))
 		snapshot, err = b.LoadSnapshot()
@@ -56,7 +56,7 @@ func TestDNSDiscoveryRetainsFailedSourceUntilRecovery(t *testing.T) {
 		require.NoError(t, runIPTables("iptables", "-t", "nat", "-A", "KUBE-SERVICES", "-d", "10.96.0.10/32", "-p", "tcp", "--dport", "53", "-j", "KUBE-SVC-DNS"))
 		require.NoError(t, runIPTables("iptables", "-t", "nat", "-A", "KUBE-SVC-DNS", "-j", "KUBE-SEP-DNS"))
 		require.NoError(t, runIPTables("iptables", "-t", "nat", "-A", "KUBE-SEP-DNS", "-p", "tcp", "-j", "DNAT", "--to-destination", "10.85.1.27:53"))
-		b := &autoRouteIPVSDNSBypass{path: ipvsTablePath}
+		b := &routeMonitor{path: ipvsTablePath}
 		before, err := b.LoadSnapshot()
 		require.NoError(t, err)
 		require.NotEmpty(t, before.destinations)
@@ -108,15 +108,15 @@ chain stale-endpoint { meta l4proto udp dnat to %s; }
 				cmd.Stdin = strings.NewReader(program)
 				out, err := cmd.CombinedOutput()
 				require.NoError(t, err, string(out))
-				b := &autoRouteIPVSDNSBypass{path: ipvsTablePath}
+				b := &routeMonitor{path: ipvsTablePath}
 				snapshot, err := b.LoadSnapshot()
 				require.NoError(t, err)
 				require.Equal(t, []netip.Addr{netip.MustParseAddr(vip)}, snapshot.services)
-				var expected []ipvsDNSDestination
+				var expected []serviceDNSBackend
 				for _, protocol := range []int{unix.IPPROTO_TCP, unix.IPPROTO_UDP} {
 					expected = append(expected,
-						ipvsDNSDestination{protocol: protocol, endpoint: netip.MustParseAddrPort(endpoint(first, 53))},
-						ipvsDNSDestination{protocol: protocol, endpoint: netip.MustParseAddrPort(endpoint(second, 5353))})
+						serviceDNSBackend{protocol: protocol, endpoint: netip.MustParseAddrPort(endpoint(first, 53))},
+						serviceDNSBackend{protocol: protocol, endpoint: netip.MustParseAddrPort(endpoint(second, 5353))})
 				}
 				require.ElementsMatch(t, expected, snapshot.destinations)
 				require.Empty(t, snapshot.ipvs.hasServices)

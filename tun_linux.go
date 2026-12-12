@@ -36,11 +36,11 @@ type NativeTun struct {
 	options              Options
 	routeAccess          sync.Mutex
 	dnatBypass           *autoRouteDNATBypass
-	ipvsDNSBypass        *autoRouteIPVSDNSBypass
+	routeMonitor         *routeMonitor
 	serviceRoutes        [2]map[serviceRoute]bool
 	forwardPriority      [2]int
 	localIngressPriority [2]int
-	ipvsDNSPending       map[ipvsDNSDestination]bool
+	ipvsDNSPending       map[serviceDNSBackend]bool
 	ruleIndex6           []int
 	readAccess           sync.Mutex
 	writeAccess          sync.Mutex
@@ -409,7 +409,7 @@ func (t *NativeTun) configure(tunLink netlink.Link) error {
 
 	if t.options.AutoRoute && runtime.GOOS != "android" {
 		t.enableAutoRouteDNATBypass(prepareAutoRouteDNATBypass)
-		t.enableAutoRouteIPVSDNSBypass(ipvsTablePath)
+		t.initRouteMonitor(ipvsTablePath)
 	}
 
 	err = t.setRoute(tunLink)
@@ -445,13 +445,13 @@ func (t *NativeTun) configure(tunLink netlink.Link) error {
 			}
 		}
 	}
-	if t.ipvsDNSBypass != nil {
-		t.refreshIPVSDNSBypass()
-		if err = t.ipvsDNSBypass.Start(t.refreshIPVSDNSBypass); err != nil {
+	if t.routeMonitor != nil {
+		t.refreshNetworkTopology()
+		if err = t.routeMonitor.Start(t.refreshNetworkTopology); err != nil {
 			return E.Errors(err, t.rollbackAutoRoute(tunLink))
 		}
 		// Cover changes between the initial snapshot and event subscription.
-		t.refreshIPVSDNSBypass()
+		t.refreshNetworkTopology()
 	}
 
 	if t.options.AutoRoute && runtime.GOOS == "android" {
@@ -502,8 +502,8 @@ func (t *NativeTun) enableGSO() error {
 }
 
 func (t *NativeTun) Close() error {
-	if t.ipvsDNSBypass != nil {
-		t.ipvsDNSBypass.Close()
+	if t.routeMonitor != nil {
+		t.routeMonitor.Close()
 	}
 	if t.interfaceCallback != nil {
 		t.options.InterfaceMonitor.UnregisterCallback(t.interfaceCallback)
@@ -731,8 +731,8 @@ func (t *NativeTun) rules() []*netlink.Rule {
 			priority6++
 		}
 	}
-	if t.ipvsDNSBypass != nil {
-		for _, destination := range t.ipvsDNSBypass.Destinations() {
+	if t.routeMonitor != nil {
+		for _, destination := range t.routeMonitor.ipvsDestinations() {
 			rules = append(rules, t.ipvsDNSRules(destination)...)
 		}
 		// Keep later policy priorities stable while IPVS backends change.

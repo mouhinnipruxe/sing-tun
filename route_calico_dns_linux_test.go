@@ -118,7 +118,7 @@ with socket.socket(family, socket.SOCK_STREAM if transport == "tcp" else socket.
 		n.routeAccess.Lock()
 		useLegacyServiceFirewall(t, n.dnatBypass)
 		n.routeAccess.Unlock()
-		n.refreshIPVSDNSBypass()
+		n.refreshNetworkTopology()
 	} else {
 		require.True(t, n.dnatBypass.useNFTables)
 	}
@@ -144,7 +144,7 @@ func TestNativeCNIDNSRoutes(t *testing.T) {
 					n.routeAccess.Lock()
 					useLegacyServiceFirewall(t, n.dnatBypass)
 					n.routeAccess.Unlock()
-					n.refreshIPVSDNSBypass()
+					n.refreshNetworkTopology()
 				} else {
 					require.True(t, n.dnatBypass.useNFTables)
 				}
@@ -205,15 +205,15 @@ func TestCalicoCrossSubnetDNSBackend(t *testing.T) {
 					lookup(tc.other, network, "test-tun")
 				}
 				runTestIP(t, tc.family, "route", "add", endpoint, "via", tc.peer, "dev", "edge0")
-				n.refreshIPVSDNSBypass()
+				n.refreshNetworkTopology()
 				lookup(endpoint, "udp", "test-tun")
 				runTestIP(t, tc.family, "route", "del", endpoint)
 				require.NoError(t, runIPTables(tc.tool, "-t", "nat", "-D", "KUBE-SEP-DNS", "-p", "tcp", "-j", "DNAT", "--to-destination", target))
-				n.refreshIPVSDNSBypass()
+				n.refreshNetworkTopology()
 				lookup(endpoint, "udp", "edge0")
 				lookup(endpoint, "tcp", "test-tun")
 				require.NoError(t, runIPTables(tc.tool, "-t", "nat", "-F", "KUBE-SEP-DNS"))
-				n.refreshIPVSDNSBypass()
+				n.refreshNetworkTopology()
 				lookup(endpoint, "udp", "test-tun")
 			})
 		})

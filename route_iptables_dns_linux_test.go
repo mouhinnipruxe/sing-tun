@@ -11,8 +11,8 @@ import (
 	"testing"
 )
 
-func readIPTablesServiceDNS() (ipvsSnapshot, error) {
-	var snapshot ipvsSnapshot
+func readIPTablesServiceDNS() (dnsSourceSnapshot, error) {
+	var snapshot dnsSourceSnapshot
 	var readErr error
 	for _, name := range []string{"iptables-save", "ip6tables-save"} {
 		next, err := readIPTablesServiceDNSFamily(name)
@@ -44,13 +44,13 @@ COMMIT
 `
 	snapshot := parseIPTablesServiceDNS(rules)
 	require.Equal(t, []netip.Addr{netip.MustParseAddr("10.10.0.10")}, snapshot.services)
-	require.ElementsMatch(t, []ipvsDNSDestination{
+	require.ElementsMatch(t, []serviceDNSBackend{
 		{protocol: unix.IPPROTO_UDP, endpoint: netip.MustParseAddrPort("10.122.1.2:53")},
 		{protocol: unix.IPPROTO_UDP, endpoint: netip.MustParseAddrPort("10.122.2.3:5353")},
 		{protocol: unix.IPPROTO_TCP, endpoint: netip.MustParseAddrPort("10.122.1.2:53")},
 	}, snapshot.destinations)
 	require.Empty(t, snapshot.hasServices, "iptables must not enable IPVS-specific routing")
-	n := &NativeTun{ipvsDNSBypass: &autoRouteIPVSDNSBypass{observed: snapshot.destinations, observedServices: snapshot.services}}
+	n := &NativeTun{routeMonitor: &routeMonitor{observed: snapshot.destinations, observedServices: snapshot.services}}
 	require.ElementsMatch(t, []netip.Addr{netip.MustParseAddr("10.122.1.2"), netip.MustParseAddr("10.122.2.3")}, n.ServiceDNSAddresses())
 	require.Empty(t, parseIPTablesServiceDNS("*nat\nCOMMIT\n").destinations)
 }
@@ -61,7 +61,7 @@ func TestIPTablesServiceDNSIPv6(t *testing.T) {
 -A KUBE-SEP-DNS -p tcp -j DNAT --to-destination [fd12::2]:5353
 `)
 	require.Equal(t, []netip.Addr{netip.MustParseAddr("fd10::a")}, snapshot.services)
-	require.Equal(t, []ipvsDNSDestination{{protocol: unix.IPPROTO_TCP, endpoint: netip.MustParseAddrPort("[fd12::2]:5353")}}, snapshot.destinations)
+	require.Equal(t, []serviceDNSBackend{{protocol: unix.IPPROTO_TCP, endpoint: netip.MustParseAddrPort("[fd12::2]:5353")}}, snapshot.destinations)
 }
 
 func TestIPTablesServiceDNSLiveSnapshot(t *testing.T) {
@@ -77,7 +77,7 @@ func TestIPTablesServiceDNSLiveSnapshot(t *testing.T) {
 			output, err := exec.Command(binary+"-save", "-t", "nat").CombinedOutput()
 			require.NoError(t, err, string(output))
 			snapshot := parseIPTablesServiceDNS(string(output))
-			require.Equal(t, []ipvsDNSDestination{{protocol: unix.IPPROTO_UDP, endpoint: netip.MustParseAddrPort("10.85.1.27:5353")}}, snapshot.destinations)
+			require.Equal(t, []serviceDNSBackend{{protocol: unix.IPPROTO_UDP, endpoint: netip.MustParseAddrPort("10.85.1.27:5353")}}, snapshot.destinations)
 			for _, chain := range []string{"KUBE-SERVICES", "KUBE-SVC-DNS", "KUBE-SEP-DNS"} {
 				require.NoError(t, runIPTables(binary, "-t", "nat", "-F", chain))
 			}

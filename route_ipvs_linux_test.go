@@ -30,7 +30,7 @@ TCP  [fd00::a]:0035 rr
   -> [fd00::46]:0035    Masq    1      0          0
 `))
 	require.NoError(t, err)
-	require.Equal(t, []ipvsDNSDestination{
+	require.Equal(t, []serviceDNSBackend{
 		{protocol: unix.IPPROTO_TCP, endpoint: netip.MustParseAddrPort("10.122.219.70:53")},
 		{protocol: unix.IPPROTO_TCP, endpoint: netip.MustParseAddrPort("10.122.219.71:53")},
 		{protocol: unix.IPPROTO_UDP, endpoint: netip.MustParseAddrPort("10.122.219.71:53")},
@@ -40,11 +40,11 @@ TCP  [fd00::a]:0035 rr
 
 func TestAutoRouteIPVSDNSBypassRule(t *testing.T) {
 	nativeTun := &NativeTun{
-		ipvsDNSBypass: &autoRouteIPVSDNSBypass{
-			destinations: []ipvsDNSDestination{
+		routeMonitor: &routeMonitor{ipvs: ipvsRuleState{
+			destinations: []serviceDNSBackend{
 				{protocol: unix.IPPROTO_UDP, endpoint: netip.MustParseAddrPort("10.122.219.70:53")},
 			},
-		},
+		}},
 		options: Options{
 			AutoRoute:          true,
 			IPRoute2RuleIndex:  DefaultIPRoute2RuleIndex,
@@ -76,29 +76,29 @@ func TestAutoRouteIPVSDNSBypassRule(t *testing.T) {
 func TestAutoRouteIPVSDNSBypassReload(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "ip_vs")
 	require.NoError(t, os.WriteFile(path, []byte("UDP  0A0A000A:0035 rr\n  -> 0A7ADB46:0035 Masq 1 0 0\n"), 0o600))
-	bypass, err := newAutoRouteIPVSDNSBypass(path)
+	bypass, err := newRouteMonitor(path)
 	require.NoError(t, err)
-	require.Equal(t, []ipvsDNSDestination{{protocol: unix.IPPROTO_UDP, endpoint: netip.MustParseAddrPort("10.122.219.70:53")}}, bypass.Destinations())
+	require.Equal(t, []serviceDNSBackend{{protocol: unix.IPPROTO_UDP, endpoint: netip.MustParseAddrPort("10.122.219.70:53")}}, bypass.ipvsDestinations())
 
 	require.NoError(t, os.WriteFile(path, []byte("UDP  0A0A000A:0035 rr\n  -> 0A7ADB47:0035 Masq 1 0 0\n"), 0o600))
-	destinations, err := bypass.Load()
+	destinations, err := bypass.loadIPVSDestinations()
 	require.NoError(t, err)
-	require.NotEqual(t, bypass.Destinations(), destinations)
-	bypass.Replace(destinations)
-	require.Equal(t, []ipvsDNSDestination{{protocol: unix.IPPROTO_UDP, endpoint: netip.MustParseAddrPort("10.122.219.71:53")}}, bypass.Destinations())
+	require.NotEqual(t, bypass.ipvsDestinations(), destinations)
+	bypass.replaceIPVSDestinations(destinations)
+	require.Equal(t, []serviceDNSBackend{{protocol: unix.IPPROTO_UDP, endpoint: netip.MustParseAddrPort("10.122.219.71:53")}}, bypass.ipvsDestinations())
 }
 
 func TestAutoRouteIPVSDNSBypassMissingTable(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "ip_vs")
-	bypass, err := newAutoRouteIPVSDNSBypass(path)
+	bypass, err := newRouteMonitor(path)
 	require.NoError(t, err)
 	require.NotNil(t, bypass)
-	require.Empty(t, bypass.Destinations())
+	require.Empty(t, bypass.ipvsDestinations())
 
 	require.NoError(t, os.WriteFile(path, []byte("UDP  0A0A000A:0035 rr\n  -> 0A7ADB46:0035 Masq 1 0 0\n"), 0o600))
-	destinations, err := bypass.Load()
+	destinations, err := bypass.loadIPVSDestinations()
 	require.NoError(t, err)
-	require.Equal(t, []ipvsDNSDestination{{protocol: unix.IPPROTO_UDP, endpoint: netip.MustParseAddrPort("10.122.219.70:53")}}, destinations)
+	require.Equal(t, []serviceDNSBackend{{protocol: unix.IPPROTO_UDP, endpoint: netip.MustParseAddrPort("10.122.219.70:53")}}, destinations)
 }
 
 func TestServiceDNSRoutesSurviveInitialIPVSReadFailure(t *testing.T) {
@@ -112,22 +112,22 @@ func TestServiceDNSRoutesSurviveInitialIPVSReadFailure(t *testing.T) {
 		require.NoError(t, os.Mkdir(path, 0o700))
 		n := newIPVSDNSRuleTestTun()
 		t.Cleanup(func() { require.NoError(t, n.unsetRules()) })
-		n.enableAutoRouteIPVSDNSBypass(path)
-		if n.ipvsDNSBypass != nil {
-			n.refreshIPVSDNSBypass()
+		n.initRouteMonitor(path)
+		if n.routeMonitor != nil {
+			n.refreshNetworkTopology()
 		}
 		require.Contains(t, runTestIP(t, "-4", "rule", "show"), "to 10.85.1.0/24", "Cilium DNS lookup must be installed while IPVS cannot be read")
 		require.NoError(t, os.Remove(path))
 		require.NoError(t, os.WriteFile(path, []byte("UDP  0A0A000A:0035 rr\n  -> 0A7ADB46:0035 Masq 1 0 0\n"), 0o600))
-		n.refreshIPVSDNSBypass()
+		n.refreshNetworkTopology()
 		require.Contains(t, runTestIP(t, "-4", "rule", "show"), "to 10.122.219.70", "a subsequent refresh must install the IPVS backend")
 	})
 }
 
 func TestUpdateIPVSDNSRulesUsesExactDifference(t *testing.T) {
 	nativeTun := newIPVSDNSRuleTestTun()
-	oldDestinations := []ipvsDNSDestination{{protocol: unix.IPPROTO_UDP, endpoint: netip.MustParseAddrPort("10.122.219.70:53")}}
-	newDestinations := []ipvsDNSDestination{{protocol: unix.IPPROTO_TCP, endpoint: netip.MustParseAddrPort("10.122.219.71:53")}}
+	oldDestinations := []serviceDNSBackend{{protocol: unix.IPPROTO_UDP, endpoint: netip.MustParseAddrPort("10.122.219.70:53")}}
+	newDestinations := []serviceDNSBackend{{protocol: unix.IPPROTO_TCP, endpoint: netip.MustParseAddrPort("10.122.219.71:53")}}
 	var operations []string
 	updatedDestinations, err := nativeTun.updateIPVSDNSRules(oldDestinations, newDestinations,
 		func(rule *netlink.Rule) error {
@@ -148,8 +148,8 @@ func TestUpdateIPVSDNSRulesUsesExactDifference(t *testing.T) {
 
 func TestUpdateIPVSDNSRulesKeepsOldRulesWhenAddFails(t *testing.T) {
 	nativeTun := newIPVSDNSRuleTestTun()
-	oldDestinations := []ipvsDNSDestination{{protocol: unix.IPPROTO_UDP, endpoint: netip.MustParseAddrPort("10.122.219.70:53")}}
-	newDestinations := []ipvsDNSDestination{{protocol: unix.IPPROTO_UDP, endpoint: netip.MustParseAddrPort("10.122.219.71:53")}}
+	oldDestinations := []serviceDNSBackend{{protocol: unix.IPPROTO_UDP, endpoint: netip.MustParseAddrPort("10.122.219.70:53")}}
+	newDestinations := []serviceDNSBackend{{protocol: unix.IPPROTO_UDP, endpoint: netip.MustParseAddrPort("10.122.219.71:53")}}
 	deleteCalls := 0
 	updatedDestinations, err := nativeTun.updateIPVSDNSRules(oldDestinations, newDestinations,
 		func(*netlink.Rule) error { return errors.New("add failed") },
@@ -165,10 +165,10 @@ func TestUpdateIPVSDNSRulesKeepsOldRulesWhenAddFails(t *testing.T) {
 
 func TestUpdateIPVSDNSRulesTracksPartialUpdate(t *testing.T) {
 	nativeTun := newIPVSDNSRuleTestTun()
-	first := ipvsDNSDestination{protocol: unix.IPPROTO_TCP, endpoint: netip.MustParseAddrPort("10.122.219.70:53")}
-	second := ipvsDNSDestination{protocol: unix.IPPROTO_UDP, endpoint: netip.MustParseAddrPort("10.122.219.71:53")}
+	first := serviceDNSBackend{protocol: unix.IPPROTO_TCP, endpoint: netip.MustParseAddrPort("10.122.219.70:53")}
+	second := serviceDNSBackend{protocol: unix.IPPROTO_UDP, endpoint: netip.MustParseAddrPort("10.122.219.71:53")}
 	addCalls := 0
-	updatedDestinations, err := nativeTun.updateIPVSDNSRules(nil, []ipvsDNSDestination{first, second},
+	updatedDestinations, err := nativeTun.updateIPVSDNSRules(nil, []serviceDNSBackend{first, second},
 		func(*netlink.Rule) error {
 			addCalls++
 			if addCalls == 4 {
@@ -179,17 +179,17 @@ func TestUpdateIPVSDNSRulesTracksPartialUpdate(t *testing.T) {
 		func(*netlink.Rule) error { return nil },
 	)
 	require.EqualError(t, err, "add IPVS DNS bypass rule for 10.122.219.71:53: add failed")
-	require.Equal(t, []ipvsDNSDestination{first, second}, updatedDestinations)
+	require.Equal(t, []serviceDNSBackend{first, second}, updatedDestinations)
 	require.True(t, nativeTun.ipvsDNSPending[second])
 	addCalls = 0
-	updatedDestinations, err = nativeTun.updateIPVSDNSRules(updatedDestinations, []ipvsDNSDestination{first, second},
+	updatedDestinations, err = nativeTun.updateIPVSDNSRules(updatedDestinations, []serviceDNSBackend{first, second},
 		func(*netlink.Rule) error { addCalls++; return nil }, func(*netlink.Rule) error { return nil })
 	require.NoError(t, err)
 	require.Equal(t, 2, addCalls)
 	require.Empty(t, nativeTun.ipvsDNSPending)
 
 	deleteCalls := 0
-	updatedDestinations, err = nativeTun.updateIPVSDNSRules([]ipvsDNSDestination{first, second}, nil,
+	updatedDestinations, err = nativeTun.updateIPVSDNSRules([]serviceDNSBackend{first, second}, nil,
 		func(*netlink.Rule) error { return nil },
 		func(*netlink.Rule) error {
 			deleteCalls++
@@ -200,7 +200,7 @@ func TestUpdateIPVSDNSRulesTracksPartialUpdate(t *testing.T) {
 		},
 	)
 	require.EqualError(t, err, "delete IPVS DNS bypass rule for 10.122.219.71:53: delete failed")
-	require.Equal(t, []ipvsDNSDestination{second}, updatedDestinations)
+	require.Equal(t, []serviceDNSBackend{second}, updatedDestinations)
 }
 
 func newIPVSDNSRuleTestTun() *NativeTun {

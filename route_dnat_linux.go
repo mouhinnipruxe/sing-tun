@@ -45,7 +45,7 @@ type autoRouteDNATBypass struct {
 	srcValidMarks srcValidMarkOwner
 	iptablesPath  string
 	ip6tablesPath string
-	ipvsOutput    [2][]ipvsDNSDestination
+	ipvsOutput    [2][]serviceDNSBackend
 	ipvsActive    [2]bool
 	dnsRules      [2][]*netlink.Rule
 	forwardScopes [2]serviceForwardScope
@@ -202,7 +202,7 @@ func (b *autoRouteDNATBypass) cleanupBase() error {
 		err = b.cleanupIPTables()
 	}
 	if err == nil {
-		b.ipvsOutput = [2][]ipvsDNSDestination{}
+		b.ipvsOutput = [2][]serviceDNSBackend{}
 		b.ipvsActive = [2]bool{}
 		b.forwardScopes = [2]serviceForwardScope{}
 		b.localDNAT = [2][]netip.Prefix{}
@@ -398,8 +398,6 @@ func dnatMarkExpressions(options *Options) []expr.Any {
 	)
 	return nativeDNATMark(expressions, options)
 }
-
-const ciliumIdentityMask = ciliumMarkMask &^ ciliumRouteBit
 
 func nativeDNATMark(expressions []expr.Any, options *Options) []expr.Any {
 	expressions = append(expressions,

@@ -34,7 +34,7 @@ func (b *autoRouteDNATBypass) ipvsReplyChain() string {
 // IPVS looks up the backend route before translating the packet, without L4 ports.
 // Tag IPVS-forwarded connections in OUTPUT so replies bypass TUN, and re-route
 // translated DNS tuples in OUTPUT when the initial lookup selected this TUN.
-func (b *autoRouteDNATBypass) updateIPVSDNSOutput(family int, next []ipvsDNSDestination, active bool) error {
+func (b *autoRouteDNATBypass) updateIPVSDNSOutput(family int, next []serviceDNSBackend, active bool) error {
 	if family == 0 && len(b.options.Inet4Address) == 0 || family == 1 && len(b.options.Inet6Address) == 0 {
 		return nil
 	}
@@ -60,7 +60,7 @@ func (b *autoRouteDNATBypass) updateIPVSDNSOutput(family int, next []ipvsDNSDest
 	return err
 }
 
-func (b *autoRouteDNATBypass) replaceNFTIPVSOutput(ipv6 bool, targets []ipvsDNSDestination, active bool) error {
+func (b *autoRouteDNATBypass) replaceNFTIPVSOutput(ipv6 bool, targets []serviceDNSBackend, active bool) error {
 	family := nftables.TableFamilyIPv4
 	offset := uint32(16)
 	if ipv6 {
@@ -156,7 +156,7 @@ func (b *autoRouteDNATBypass) replaceNFTIPVSOutput(ipv6 bool, targets []ipvsDNSD
 	return nft.Flush()
 }
 
-func (b *autoRouteDNATBypass) replaceIPTablesIPVSOutput(path string, ipv6, existed bool, targets []ipvsDNSDestination, active bool) error {
+func (b *autoRouteDNATBypass) replaceIPTablesIPVSOutput(path string, ipv6, existed bool, targets []serviceDNSBackend, active bool) error {
 	chain := b.ipvsOutputChain()
 	reply := b.ipvsReplyChain()
 	var rules bytes.Buffer

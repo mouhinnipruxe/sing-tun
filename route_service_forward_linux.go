@@ -71,16 +71,6 @@ func (s serviceForwardScope) hasBackend(addr netip.Addr) bool {
 	return false
 }
 
-// With Cilium's MARK_MAGIC_IDENTITY the upper 16 and lower 8 bits hold
-// the security identity. Its key index is zero. Borrow one key-index bit
-// only for route lookup, then restore it before forward or input filtering.
-const (
-	ciliumMarkMask       = 0xff00
-	ciliumIdentity       = 0x0f00
-	ciliumRouteBit       = 0x1000
-	ciliumRoutedIdentity = ciliumIdentity | ciliumRouteBit
-)
-
 func (b *autoRouteDNATBypass) prepareCalicoQueue(needed bool) error {
 	if b.calicoQueue.running() {
 		return nil

@@ -187,7 +187,7 @@ while True:
 				if !marked {
 					require.NotEmpty(t, snapshot.destinations)
 				}
-				n := &NativeTun{ipvsDNSBypass: &autoRouteIPVSDNSBypass{observed: snapshot.destinations, observedServices: snapshot.services}}
+				n := &NativeTun{routeMonitor: &routeMonitor{observed: snapshot.destinations, observedServices: snapshot.services}}
 				runTestIP(t, "link", "add", "test-tun", "type", "dummy")
 				runTestIP(t, "addr", "add", "198.18.0.1/30", "dev", "test-tun")
 				runTestIP(t, "link", "set", "test-tun", "up")

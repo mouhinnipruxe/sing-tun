@@ -34,9 +34,9 @@ func TestIPVSDNSOutputUpdateRetry(t *testing.T) {
 			require.NoError(t, b.Start())
 			t.Cleanup(func() { require.NoError(t, b.Close()) })
 			n.dnatBypass = b
-			first := ipvsDNSDestination{protocol: unix.IPPROTO_UDP, endpoint: netip.MustParseAddrPort("192.0.2.53:1053")}
-			second := ipvsDNSDestination{protocol: unix.IPPROTO_UDP, endpoint: netip.MustParseAddrPort("192.0.2.53:2053")}
-			for _, dst := range []ipvsDNSDestination{first, second} {
+			first := serviceDNSBackend{protocol: unix.IPPROTO_UDP, endpoint: netip.MustParseAddrPort("192.0.2.53:1053")}
+			second := serviceDNSBackend{protocol: unix.IPPROTO_UDP, endpoint: netip.MustParseAddrPort("192.0.2.53:2053")}
+			for _, dst := range []serviceDNSBackend{first, second} {
 				for _, rule := range n.ipvsDNSRules(dst) {
 					rule := rule
 					t.Cleanup(func() { _ = deleteIPVSDNSRule(rule) })
@@ -55,17 +55,17 @@ func TestIPVSDNSOutputUpdateRetry(t *testing.T) {
 				}
 				return ports
 			}
-			current, err := n.updateIPVSDNSRules(nil, []ipvsDNSDestination{first}, addIPVSDNSRule, deleteIPVSDNSRule)
+			current, err := n.updateIPVSDNSRules(nil, []serviceDNSBackend{first}, addIPVSDNSRule, deleteIPVSDNSRule)
 			require.NoError(t, err)
 			table, path := b.tableName, b.iptablesPath
 			b.tableName = strings.Repeat("x", 1024)
 			b.iptablesPath = filepath.Join(t.TempDir(), "missing-iptables")
-			current, err = n.updateIPVSDNSRules(current, []ipvsDNSDestination{second}, addIPVSDNSRule, deleteIPVSDNSRule)
+			current, err = n.updateIPVSDNSRules(current, []serviceDNSBackend{second}, addIPVSDNSRule, deleteIPVSDNSRule)
 			b.tableName, b.iptablesPath = table, path
 			require.Error(t, err)
 			require.ElementsMatch(t, []uint16{1053, 1053, 2053, 2053}, list(), "old routing must survive an uncommitted firewall update")
-			require.Equal(t, []ipvsDNSDestination{first}, b.ipvsOutput[0])
-			current, err = n.updateIPVSDNSRules(current, []ipvsDNSDestination{second}, addIPVSDNSRule, deleteIPVSDNSRule)
+			require.Equal(t, []serviceDNSBackend{first}, b.ipvsOutput[0])
+			current, err = n.updateIPVSDNSRules(current, []serviceDNSBackend{second}, addIPVSDNSRule, deleteIPVSDNSRule)
 			require.NoError(t, err)
 			require.Equal(t, []uint16{2053, 2053}, list())
 			_, err = n.updateIPVSDNSRules(current, nil, addIPVSDNSRule, deleteIPVSDNSRule)
@@ -97,15 +97,15 @@ func TestIPVSDNSUpdateKeepsHealthyFamilyIndependent(t *testing.T) {
 		backend6 := netip.MustParseAddrPort("[fd52:1::27]:53")
 		ipvs("-A", "-u", vip4, "-s", "rr")
 		ipvs("-a", "-u", vip4, "-r", previous.String(), "-m")
-		before, err := n.ipvsDNSBypass.Load()
+		before, err := n.routeMonitor.loadIPVSDestinations()
 		require.NoError(t, err)
-		require.Equal(t, []ipvsDNSDestination{{unix.IPPROTO_UDP, previous}}, before)
+		require.Equal(t, []serviceDNSBackend{{unix.IPPROTO_UDP, previous}}, before)
 		current, err := n.updateIPVSDNSRules(nil, before, addIPVSDNSRule, deleteIPVSDNSRule)
 		require.NoError(t, err)
 		hasIPVSRule := func(endpoint netip.AddrPort) bool {
 			rules, err := netlink.RuleList(netlink.FAMILY_V4)
 			require.NoError(t, err)
-			expected := n.ipvsDNSRules(ipvsDNSDestination{unix.IPPROTO_UDP, endpoint})[0]
+			expected := n.ipvsDNSRules(serviceDNSBackend{unix.IPPROTO_UDP, endpoint})[0]
 			for _, rule := range rules {
 				if rule.Dst == expected.Dst && rule.Mark == expected.Mark && rule.IifName == "lo" &&
 					rule.Table == expected.Table && rule.IPProto == expected.IPProto &&
@@ -122,9 +122,9 @@ func TestIPVSDNSUpdateKeepsHealthyFamilyIndependent(t *testing.T) {
 		ipvs("-a", "-u", vip4, "-r", replacement.String(), "-m")
 		ipvs("-A", "-u", vip6, "-s", "rr")
 		ipvs("-a", "-u", vip6, "-r", backend6.String(), "-m")
-		after, err := n.ipvsDNSBypass.Load()
+		after, err := n.routeMonitor.loadIPVSDestinations()
 		require.NoError(t, err)
-		require.Equal(t, []ipvsDNSDestination{{unix.IPPROTO_UDP, replacement}, {unix.IPPROTO_UDP, backend6}}, after)
+		require.Equal(t, []serviceDNSBackend{{unix.IPPROTO_UDP, replacement}, {unix.IPPROTO_UDP, backend6}}, after)
 
 		path := b.ip6tablesPath
 		defer func() { b.ip6tablesPath = path }()

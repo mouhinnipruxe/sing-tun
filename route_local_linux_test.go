@@ -139,17 +139,21 @@ while True:
 }
 
 func TestLocalWorkloadIngress(t *testing.T) {
+	local := func(link netlink.Link, members ...netlink.Link) bool {
+		network := inspectNetwork(append([]netlink.Link{link}, members...))
+		return network.roles[link.Attrs().Index]&localWorkload != 0
+	}
 	bridge := &netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: "br-test", Index: 10}}
 	member := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "veth-test", Index: 11, MasterIndex: 10}}
 	physical := &netlink.Device{LinkAttrs: netlink.LinkAttrs{Name: "eth0", Index: 12, MasterIndex: 10}}
-	require.False(t, isLocalWorkloadIngress(bridge, []netlink.Link{bridge}))
-	require.True(t, isLocalWorkloadIngress(bridge, []netlink.Link{bridge, member}))
-	require.False(t, isLocalWorkloadIngress(bridge, []netlink.Link{bridge, member, physical}))
+	require.False(t, local(bridge))
+	require.True(t, local(bridge, member))
+	require.False(t, local(bridge, member, physical))
 	for _, name := range []string{"cali123", "lxc123"} {
-		require.True(t, isLocalWorkloadIngress(&netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: name}}, nil))
+		require.True(t, local(&netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: name}}))
 	}
 	for _, name := range []string{"eth0", "tunl0", "vxlan.calico", "cilium_host"} {
-		require.False(t, isLocalWorkloadIngress(&netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: name}}, nil))
+		require.False(t, local(&netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: name}}))
 	}
 }
 

@@ -113,7 +113,7 @@ func checkForwardedDNSRoute(t *testing.T, mode string) {
 		n.routeAccess.Lock()
 		useLegacyServiceFirewall(t, n.dnatBypass)
 		n.routeAccess.Unlock()
-		n.refreshIPVSDNSBypass()
+		n.refreshNetworkTopology()
 	}
 	send := func(address, payload string) {
 		t.Helper()

@@ -5,7 +5,6 @@ package tun
 import (
 	"errors"
 	"net/netip"
-	"strings"
 
 	"github.com/sagernet/netlink"
 	"go4.org/netipx"
@@ -118,14 +117,6 @@ func (t *NativeTun) syncServicePlans(next [2]serviceRoutePlan) error {
 	return err
 }
 
-func isCNIDNSInterface(name string) bool {
-	switch name {
-	case "cni0", "cbr0", "tunl0", "vxlan.calico", "vxlan-v6.calico", "wireguard.cali", "wg-v6.cali":
-		return true
-	}
-	return strings.HasPrefix(name, "flannel.") || strings.HasPrefix(name, "flannel-")
-}
-
 // Socket load balancing can translate DNS to a backend before the first
 // lookup. Calico can route the Service itself to its BPF ingress device.
 // DNS can arrive already translated by another node, without a local DNAT
@@ -136,16 +127,17 @@ func (t *NativeTun) discoverServiceRoutes() ([2]serviceRoutePlan, error) {
 		next[i].routes = make(map[serviceRoute]bool)
 	}
 	var generation uint64
-	if t.ipvsDNSBypass != nil {
-		generation = t.ipvsDNSBypass.topologyVersion.Load()
+	if t.routeMonitor != nil {
+		generation = t.routeMonitor.topologyVersion.Load()
 	}
 	links, err := netlink.LinkList()
 	if err != nil {
 		return next, err
 	}
+	network := inspectNetwork(links)
 	if t.options.AutoRouteLocalOnly {
 		for _, link := range links {
-			if !isLocalWorkloadIngress(link, links) {
+			if network.roles[link.Attrs().Index]&localWorkload == 0 {
 				continue
 			}
 			for i, address := range []netip.Addr{netip.IPv4Unspecified(), netip.IPv6Unspecified()} {
@@ -157,47 +149,11 @@ func (t *NativeTun) discoverServiceRoutes() ([2]serviceRoutePlan, error) {
 		}
 	}
 	t.addServiceDNSPolicies(&next)
-	gateways := make(map[int]string)
-	workloads := make(map[int]string)
-	cniDNS := make(map[int]bool)
-	var vxlanParent [2]int
-	var calicoBPF bool
-	for _, link := range links {
-		a := link.Attrs()
-		if isCNIDNSInterface(a.Name) {
-			cniDNS[a.Index] = true
-		}
-		if vxlan, ok := link.(*netlink.Vxlan); ok {
-			switch a.Name {
-			case "vxlan.calico":
-				vxlanParent[0] = vxlan.VtepDevIndex
-			case "vxlan-v6.calico":
-				vxlanParent[1] = vxlan.VtepDevIndex
-			}
-		}
-		if link.Type() != "veth" {
-			continue
-		}
-		switch {
-		case a.Name == "cilium_host" || a.Name == "bpfin.cali":
-			gateways[a.Index] = a.Name
-			calicoBPF = calicoBPF || a.Name == "bpfin.cali"
-		case strings.HasPrefix(a.Name, "cali"):
-			workloads[a.Index] = a.Name
-		}
-	}
-	if len(gateways) == 0 && len(workloads) == 0 && len(cniDNS) == 0 {
+	if !network.needsServiceRoutes() {
 		return next, nil
 	}
-	if calicoBPF && t.ipvsDNSBypass != nil {
-		for i := range next {
-			next[i].calico = &calicoTopology{
-				generation: generation,
-				version:    &t.ipvsDNSBypass.topologyVersion,
-				workloads:  workloads,
-				uplinks:    make(map[int][]netip.Addr),
-			}
-		}
+	for i := range next {
+		next[i].calico = network.calico.probeTopology(t.routeMonitor, generation)
 	}
 	routes, err := netlink.RouteListFiltered(netlink.FAMILY_ALL, &netlink.Route{Table: unix.RT_TABLE_MAIN}, netlink.RT_FILTER_TABLE)
 	if err != nil {
@@ -223,7 +179,7 @@ func (t *NativeTun) discoverServiceRoutes() ([2]serviceRoutePlan, error) {
 			prefixLength, _ = route.Dst.Mask.Size()
 		}
 		if prefixLength == 0 {
-			if len(gateways) == 0 || route.Type != unix.RTN_UNICAST {
+			if len(network.gateways) == 0 || route.Type != unix.RTN_UNICAST {
 				continue
 			}
 			if route.LinkIndex != 0 {
@@ -246,70 +202,24 @@ func (t *NativeTun) discoverServiceRoutes() ([2]serviceRoutePlan, error) {
 			continue
 		}
 
-		device := gateways[route.LinkIndex]
-		viaGateway := route.Type == unix.RTN_UNICAST && device != "" && route.Gw != nil
-		onLinkCalico := route.Type == unix.RTN_UNICAST && workloads[route.LinkIndex] != "" && dst.IsSingleIP()
-		if route.Family == unix.AF_INET6 {
-			// IPv6 on-link routes are reported with universe scope.
-			onLinkCalico = onLinkCalico && len(route.Gw) == 0 && route.Via == nil && len(route.MultiPath) == 0
-		} else {
-			onLinkCalico = onLinkCalico && route.Scope == netlink.SCOPE_LINK
-		}
-		localBackend := calicoBPF && onLinkCalico
-		cniOverlayDNS := route.Type == unix.RTN_UNICAST && cniDNS[route.LinkIndex]
-		isService := viaGateway || onLinkCalico || cniOverlayDNS
-		// Calico CrossSubnet routes same-subnet pods via the VXLAN parent.
-		// That interface also carries unrelated LAN and Internet traffic.
-		direct := route.Type == unix.RTN_UNICAST && route.LinkIndex != 0 && route.LinkIndex == vxlanParent[i] &&
-			route.Gw != nil && route.Flags&unix.RTNH_F_ONLINK != 0
+		candidate, path := network.classifyRoute(i, route, dst)
 		previous, exists := dns[dst]
-		if exists && route.Priority == previous.metric {
+		if exists && candidate.metric == previous.metric {
 			// Equally preferred routes must agree on DNS ownership.
-			isService = isService && previous.service
-			direct = direct && previous.direct
+			candidate.service = candidate.service && previous.service
+			candidate.direct = candidate.direct && previous.direct
 		}
-		if !exists || route.Priority <= previous.metric {
-			dns[dst] = serviceDNSRoute{metric: route.Priority, service: isService, direct: direct}
+		if !exists || candidate.metric <= previous.metric {
+			dns[dst] = candidate
 		}
-		if t.dnatBypass != nil {
-			if viaGateway && device == "cilium_host" {
-				family.routes[serviceRoute{prefix: dst, forward: ciliumReply}] = true
-			}
-			if localBackend {
-				family.routes[serviceRoute{prefix: dst, iif: workloads[route.LinkIndex], forward: calicoWorkloadProbe}] = true
-			}
+		if t.dnatBypass != nil && path.forward != noServiceForwardAction {
+			family.routes[path] = true
 		}
 	}
-	if vxlanParent[0] != 0 || vxlanParent[1] != 0 {
+	if network.calico.vxlanParent != [2]int{} {
 		addCrossSubnetDNSRoutes(next, dns, t.ServiceDNSBackends())
 	}
 	return next, addServiceDNSRoutes(next, dns)
-}
-
-func addCrossSubnetDNSRoutes(next [2]serviceRoutePlan, routes map[netip.Prefix]serviceDNSRoute, backends []DNSHijackRule) {
-	// Only the discovered DNS socket on a direct route belongs to the service.
-	// Stop at the longest match, even if a more specific route is not Calico's.
-	for _, backend := range backends {
-		addr := backend.Address.Addr()
-		if backend.Address.Port() != 53 {
-			continue
-		}
-		for bits := addr.BitLen(); bits > 0; bits-- {
-			prefix, _ := addr.Prefix(bits)
-			route, found := routes[prefix]
-			if !found {
-				continue
-			}
-			if route.direct && !route.service {
-				path := serviceRoute{prefix: netip.PrefixFrom(addr, addr.BitLen()), lookupBits: bits, dnsProtocol: unix.IPPROTO_UDP}
-				if backend.Network == "tcp" {
-					path.dnsProtocol = unix.IPPROTO_TCP
-				}
-				next[path.family()].routes[path] = true
-			}
-			break
-		}
-	}
 }
 
 func (f *serviceRoutePlan) addUplink(index, family int) error {

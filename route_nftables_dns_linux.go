@@ -17,15 +17,15 @@ import (
 
 // Follow kube-proxy's DNS service-ips entries, including anonymous verdict
 // maps used for endpoint selection. Unreachable and non-DNS chains are ignored.
-func readNFTablesServiceDNS(family nftables.TableFamily) (ipvsSnapshot, error) {
+func readNFTablesServiceDNS(family nftables.TableFamily) (dnsSourceSnapshot, error) {
 	nft, err := nftables.New()
 	if err != nil {
-		return ipvsSnapshot{}, err
+		return dnsSourceSnapshot{}, err
 	}
 	defer nft.CloseLasting()
 	tables, err := nft.ListTablesOfFamily(family)
 	if err != nil {
-		return ipvsSnapshot{}, err
+		return dnsSourceSnapshot{}, err
 	}
 	var table *nftables.Table
 	for _, candidate := range tables {
@@ -35,11 +35,11 @@ func readNFTablesServiceDNS(family nftables.TableFamily) (ipvsSnapshot, error) {
 		}
 	}
 	if table == nil {
-		return ipvsSnapshot{}, nil
+		return dnsSourceSnapshot{}, nil
 	}
 	sets, err := nft.GetSets(table)
 	if err != nil {
-		return ipvsSnapshot{}, err
+		return dnsSourceSnapshot{}, err
 	}
 	maps := make(map[string]*nftables.Set)
 	for _, set := range sets {
@@ -49,7 +49,7 @@ func readNFTablesServiceDNS(family nftables.TableFamily) (ipvsSnapshot, error) {
 		}
 	}
 	if maps["service-ips"] == nil {
-		return ipvsSnapshot{}, nil
+		return dnsSourceSnapshot{}, nil
 	}
 	elements := make(map[string][]nftables.SetElement)
 	loadMap := func(name string) ([]nftables.SetElement, error) {
@@ -64,14 +64,14 @@ func readNFTablesServiceDNS(family nftables.TableFamily) (ipvsSnapshot, error) {
 	}
 	frontends, err := loadMap("service-ips")
 	if err != nil {
-		return ipvsSnapshot{}, err
+		return dnsSourceSnapshot{}, err
 	}
 	addressSize := 4
 	if family == nftables.TableFamilyIPv6 {
 		addressSize = 16
 	}
 	services := make(map[netip.Addr]bool)
-	backends := make(map[ipvsDNSDestination]struct{})
+	backends := make(map[serviceDNSBackend]struct{})
 	rules := make(map[string][]*nftables.Rule)
 	for _, frontend := range frontends {
 		// Concatenated nftables fields each occupy a multiple of four bytes.
@@ -88,7 +88,7 @@ func readNFTablesServiceDNS(family nftables.TableFamily) (ipvsSnapshot, error) {
 		}
 		chain, err := nftablesElementChain(frontend)
 		if err != nil {
-			return ipvsSnapshot{}, err
+			return dnsSourceSnapshot{}, err
 		}
 		pending := []string{chain}
 		seen := make(map[string]bool)
@@ -103,7 +103,7 @@ func readNFTablesServiceDNS(family nftables.TableFamily) (ipvsSnapshot, error) {
 			if !loaded {
 				current, err = nft.GetRules(table, &nftables.Chain{Name: chain, Table: table})
 				if err != nil {
-					return ipvsSnapshot{}, err
+					return dnsSourceSnapshot{}, err
 				}
 				rules[chain] = current
 			}
@@ -123,12 +123,12 @@ func readNFTablesServiceDNS(family nftables.TableFamily) (ipvsSnapshot, error) {
 						}
 						entries, err := loadMap(value.SetName)
 						if err != nil {
-							return ipvsSnapshot{}, err
+							return dnsSourceSnapshot{}, err
 						}
 						for _, entry := range entries {
 							target, err := nftablesElementChain(entry)
 							if err != nil {
-								return ipvsSnapshot{}, err
+								return dnsSourceSnapshot{}, err
 							}
 							pending = append(pending, target)
 						}
@@ -139,24 +139,24 @@ func readNFTablesServiceDNS(family nftables.TableFamily) (ipvsSnapshot, error) {
 						ip, valid := netip.AddrFromSlice(registers[value.RegAddrMin])
 						port := registers[value.RegProtoMin]
 						if !valid || ip.Is6() != address.Is6() || len(port) < 2 {
-							return ipvsSnapshot{}, fmt.Errorf("read kube-proxy DNS endpoint in chain %s: missing DNAT address or port", chain)
+							return dnsSourceSnapshot{}, fmt.Errorf("read kube-proxy DNS endpoint in chain %s: missing DNAT address or port", chain)
 						}
 						endpoint := netip.AddrPortFrom(ip, binary.BigEndian.Uint16(port))
 						if endpoint.Port() != 0 {
 							services[address] = true
-							backends[ipvsDNSDestination{protocol: protocol, endpoint: endpoint}] = struct{}{}
+							backends[serviceDNSBackend{protocol: protocol, endpoint: endpoint}] = struct{}{}
 						}
 					}
 				}
 			}
 		}
 	}
-	var snapshot ipvsSnapshot
+	var snapshot dnsSourceSnapshot
 	for address := range services {
 		snapshot.services = append(snapshot.services, address)
 	}
 	sort.Slice(snapshot.services, func(i, j int) bool { return snapshot.services[i].Less(snapshot.services[j]) })
-	snapshot.destinations = sortedIPVSDNSDestinations(backends)
+	snapshot.destinations = sortedServiceDNSBackends(backends)
 	return snapshot, nil
 }
 

@@ -257,7 +257,7 @@ else:
 		n.routeAccess.Lock()
 		useLegacyServiceFirewall(t, n.dnatBypass)
 		n.routeAccess.Unlock()
-		n.refreshIPVSDNSBypass()
+		n.refreshNetworkTopology()
 	}
 
 	probe("tcp", "ipvs-tcp-with-tun")
@@ -353,7 +353,7 @@ while True:
 	n.routeAccess.Lock()
 	useLegacyServiceFirewall(t, n.dnatBypass)
 	n.routeAccess.Unlock()
-	n.refreshIPVSDNSBypass()
+	n.refreshNetworkTopology()
 
 	// ClusterIP DNS must reach CoreDNS rather than TUN.
 	out, err := exec.Command("ip", "netns", "exec", "pod-client", "python3", "-c", `

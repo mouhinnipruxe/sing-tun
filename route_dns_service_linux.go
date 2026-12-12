@@ -16,13 +16,17 @@ func (o *Options) serviceDNSListeners() []netip.Addr {
 
 // ServiceDNSAddresses reports discovered backends, independently of installed rules.
 func (t *NativeTun) ServiceDNSAddresses() []netip.Addr {
-	if t.ipvsDNSBypass == nil {
+	if t.routeMonitor == nil {
 		return nil
 	}
-	t.ipvsDNSBypass.access.RLock()
-	defer t.ipvsDNSBypass.access.RUnlock()
+	t.routeMonitor.access.RLock()
+	defer t.routeMonitor.access.RUnlock()
+	return backendAddresses(t.routeMonitor.observed)
+}
+
+func backendAddresses(backends []serviceDNSBackend) []netip.Addr {
 	addresses := make(map[netip.Addr]bool)
-	for _, backend := range t.ipvsDNSBypass.observed {
+	for _, backend := range backends {
 		addresses[backend.endpoint.Addr()] = true
 	}
 	result := make([]netip.Addr, 0, len(addresses))
@@ -35,13 +39,12 @@ func (t *NativeTun) ServiceDNSAddresses() []netip.Addr {
 
 // ServiceDNSDestinations includes virtual services and their current backends.
 func (t *NativeTun) ServiceDNSDestinations() []netip.Addr {
-	addresses := t.ServiceDNSAddresses()
-	if t.ipvsDNSBypass == nil {
-		return addresses
+	if t.routeMonitor == nil {
+		return nil
 	}
-	t.ipvsDNSBypass.access.RLock()
-	defer t.ipvsDNSBypass.access.RUnlock()
-	return append(addresses, t.ipvsDNSBypass.observedServices...)
+	t.routeMonitor.access.RLock()
+	defer t.routeMonitor.access.RUnlock()
+	return append(backendAddresses(t.routeMonitor.observed), t.routeMonitor.observedServices...)
 }
 
 func (o *Options) serviceDNSPorts() []uint16 {
@@ -61,13 +64,13 @@ func (o *Options) serviceDNSPorts() []uint16 {
 
 // ServiceDNSBackends retains listener protocols and ports for reply protection.
 func (t *NativeTun) ServiceDNSBackends() []DNSHijackRule {
-	if t.ipvsDNSBypass == nil {
+	if t.routeMonitor == nil {
 		return nil
 	}
-	t.ipvsDNSBypass.access.RLock()
-	defer t.ipvsDNSBypass.access.RUnlock()
-	result := make([]DNSHijackRule, 0, len(t.ipvsDNSBypass.observed))
-	for _, backend := range t.ipvsDNSBypass.observed {
+	t.routeMonitor.access.RLock()
+	defer t.routeMonitor.access.RUnlock()
+	result := make([]DNSHijackRule, 0, len(t.routeMonitor.observed))
+	for _, backend := range t.routeMonitor.observed {
 		network := "udp"
 		if backend.protocol == 6 {
 			network = "tcp"

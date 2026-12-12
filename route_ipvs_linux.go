@@ -9,262 +9,60 @@ import (
 	"io"
 	"net/netip"
 	"os"
-	"sort"
 	"strconv"
 	"strings"
-	"sync"
-	"sync/atomic"
-	"syscall"
-	"time"
 
 	E "github.com/metacubex/sing/common/exceptions"
 	"github.com/sagernet/netlink"
-	"github.com/sagernet/netlink/nl"
 	"golang.org/x/exp/slices"
 	"golang.org/x/sys/unix"
 )
 
-const (
-	ipvsTablePath          = "/proc/net/ip_vs"
-	ipvsDNSRefreshInterval = 5 * time.Second
-)
+const ipvsTablePath = "/proc/net/ip_vs"
 
-type ipvsSnapshot struct {
-	services     []netip.Addr
-	destinations []ipvsDNSDestination
+type ipvsRuleState struct {
+	destinations []serviceDNSBackend
 	hasServices  [2]bool
 }
 
-type autoRouteIPVSDNSBypass struct {
-	path string
-
-	snapshotAccess sync.Mutex
-	snapshots      map[string]ipvsSnapshot
-
-	topologyVersion  atomic.Uint64
-	access           sync.RWMutex
-	destinations     []ipvsDNSDestination
-	observed         []ipvsDNSDestination
-	observedServices []netip.Addr
-	hasServices      [2]bool
-	started          bool
-	closeOnce        sync.Once
-	events           chan struct{}
-	stop             chan struct{}
-	done             chan struct{}
-}
-
-type ipvsDNSDestination struct {
-	protocol int
-	endpoint netip.AddrPort
-}
-
-func newAutoRouteIPVSDNSBypass(path string) (*autoRouteIPVSDNSBypass, error) {
-	bypass := &autoRouteIPVSDNSBypass{
-		path:   path,
-		events: make(chan struct{}, 1),
-		stop:   make(chan struct{}),
-		done:   make(chan struct{}),
-	}
-	snapshot, err := bypass.LoadSnapshot()
-	bypass.destinations = snapshot.ipvs.destinations
-	bypass.observed = snapshot.destinations
-	bypass.observedServices = snapshot.services
-	bypass.hasServices = snapshot.ipvs.hasServices
-	return bypass, err
-}
-
-func subscribeAutoRouteNetlink(protocol int, groups ...uint) (*nl.NetlinkSocket, error) {
-	// The pinned Subscribe implementation does not set SOCK_CLOEXEC.
-	// Prevent an iptables child from keeping a closed queue or watcher alive.
-	syscall.ForkLock.RLock()
-	defer syscall.ForkLock.RUnlock()
-	socket, err := nl.Subscribe(protocol, groups...)
-	if err == nil {
-		unix.CloseOnExec(socket.GetFd())
-	}
-	return socket, err
-}
-
-func (b *autoRouteIPVSDNSBypass) Start(update func()) error {
-	b.access.Lock()
-	defer b.access.Unlock()
-	if b.started {
-		return nil
-	}
-	routes, err := subscribeAutoRouteNetlink(unix.NETLINK_ROUTE, unix.RTNLGRP_IPV4_ROUTE, unix.RTNLGRP_IPV6_ROUTE,
-		unix.RTNLGRP_LINK, unix.RTNLGRP_IPV4_IFADDR, unix.RTNLGRP_IPV6_IFADDR)
-	if err != nil {
-		return err
-	}
-	var listeners sync.WaitGroup
-	listeners.Add(1)
-	go func() {
-		defer listeners.Done()
-		notify := func() {
-			select {
-			case b.events <- struct{}{}:
-			default:
-			}
-		}
-		for {
-			messages, from, err := routes.Receive()
-			if errors.Is(err, unix.ENOBUFS) {
-				// Rebuild from a complete snapshot after lost route events.
-				b.topologyVersion.Add(1)
-				notify()
-				continue
-			}
-			if err != nil {
-				b.topologyVersion.Add(1)
-				return
-			}
-			if from.Pid != nl.PidKernel {
-				continue
-			}
-			var routeChanged, topologyChanged bool
-			for _, message := range messages {
-				switch message.Header.Type {
-				case unix.RTM_NEWLINK, unix.RTM_DELLINK, unix.RTM_NEWADDR, unix.RTM_DELADDR:
-					topologyChanged = true
-				case unix.RTM_NEWROUTE, unix.RTM_DELROUTE:
-					routeChanged = true
-				}
-			}
-			if topologyChanged {
-				b.topologyVersion.Add(1)
-			}
-			if topologyChanged || routeChanged {
-				notify()
-			}
-		}
-	}()
-	b.started = true
-	go func() {
-		defer close(b.done)
-		defer func() { routes.Close(); listeners.Wait() }()
-		ticker := time.NewTicker(ipvsDNSRefreshInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-b.stop:
-				return
-			default:
-			}
-			select {
-			case <-b.events:
-				update()
-			case <-ticker.C:
-				update()
-			case <-b.stop:
-				return
-			}
-		}
-	}()
-	return nil
-}
-
-func (b *autoRouteIPVSDNSBypass) Close() {
-	b.access.RLock()
-	started := b.started
-	b.access.RUnlock()
-	if !started {
-		return
-	}
-	b.closeOnce.Do(func() { close(b.stop) })
-	<-b.done
-}
-
-func (b *autoRouteIPVSDNSBypass) Load() ([]ipvsDNSDestination, error) {
+func (b *routeMonitor) loadIPVSDestinations() ([]serviceDNSBackend, error) {
 	snapshot, err := b.LoadSnapshot()
 	return snapshot.ipvs.destinations, err
 }
 
-func (b *autoRouteIPVSDNSBypass) Destinations() []ipvsDNSDestination {
+func (b *routeMonitor) ipvsDestinations() []serviceDNSBackend {
 	b.access.RLock()
 	defer b.access.RUnlock()
-	return append([]ipvsDNSDestination(nil), b.destinations...)
+	return append([]serviceDNSBackend(nil), b.ipvs.destinations...)
 }
 
-func (b *autoRouteIPVSDNSBypass) Replace(destinations []ipvsDNSDestination) {
+func (b *routeMonitor) replaceIPVSDestinations(destinations []serviceDNSBackend) {
 	b.access.Lock()
-	b.destinations = append([]ipvsDNSDestination(nil), destinations...)
+	b.ipvs.destinations = append([]serviceDNSBackend(nil), destinations...)
 	b.access.Unlock()
 }
 
-func (b *autoRouteIPVSDNSBypass) setHasServices(hasServices [2]bool) {
+func (b *routeMonitor) setIPVSActive(hasServices [2]bool) {
 	b.access.Lock()
-	b.hasServices = hasServices
+	b.ipvs.hasServices = hasServices
 	b.access.Unlock()
 }
 
-func (b *autoRouteIPVSDNSBypass) serviceActive(family int) bool {
+func (b *routeMonitor) ipvsActive(family int) bool {
 	if b == nil {
 		return false
 	}
 	b.access.RLock()
-	active := b.hasServices[family]
+	active := b.ipvs.hasServices[family]
 	b.access.RUnlock()
 	return active
 }
 
-func (t *NativeTun) enableAutoRouteIPVSDNSBypass(path string) {
-	bypass, err := newAutoRouteIPVSDNSBypass(path)
-	t.ipvsDNSBypass = bypass
-	if t.dnatBypass != nil {
-		t.dnatBypass.serviceEvents = bypass.events
-	}
-	if err != nil && t.options.Logger != nil {
-		t.options.Logger.Warn(E.Cause(err, "read initial IPVS DNS backends; retrying on refresh"))
-	}
-}
-
-func (t *NativeTun) refreshIPVSDNSBypass() {
-	t.routeAccess.Lock()
-	defer t.routeAccess.Unlock()
-
-	if b := t.dnatBypass; b != nil && b.useNFTables {
-		if err := b.refreshLocalDNATDestinations(); err != nil && t.options.Logger != nil {
-			t.options.Logger.Warn(E.Cause(err, "refresh published port destinations"))
-		}
-	}
-	snapshot, err := t.ipvsDNSBypass.LoadSnapshot()
-	if err != nil {
-		if t.options.Logger != nil {
-			t.options.Logger.Warn(E.Cause(err, "refresh DNS service topology"))
-		}
-	}
-	t.ipvsDNSBypass.access.Lock()
-	t.ipvsDNSBypass.observed = append([]ipvsDNSDestination(nil), snapshot.destinations...)
-	t.ipvsDNSBypass.observedServices = append([]netip.Addr(nil), snapshot.services...)
-	t.ipvsDNSBypass.access.Unlock()
-	if t.options.ServiceDNSChanged != nil {
-		defer t.options.ServiceDNSChanged()
-	}
-	if t.options.AutoRedirectMarkMode {
-		var plans [2]serviceRoutePlan
-		for i := range plans {
-			plans[i].routes = make(map[serviceRoute]bool)
-		}
-		t.addServiceDNSPolicies(&plans)
-		policyErr := t.syncServicePlans(plans)
-		if policyErr != nil && t.options.Logger != nil {
-			t.options.Logger.Warn(E.Cause(policyErr, "refresh marked DNS service policies"))
-		}
-		if b := t.dnatBypass; b != nil && len(b.options.Inet4Address) > 0 {
-			if err := b.srcValidMarks.syncForRPF(ipv4ConfPath, nil); err != nil && t.options.Logger != nil {
-				t.options.Logger.Warn(E.Cause(err, "refresh src_valid_mark"))
-			}
-		}
-		return
-	}
-	if err := t.refreshServiceRoutes(); err != nil && t.options.Logger != nil {
-		t.options.Logger.Warn(E.Cause(err, "refresh eBPF service routes"))
-	}
-	t.ipvsDNSBypass.setHasServices(snapshot.ipvs.hasServices)
-	oldDestinations := t.ipvsDNSBypass.Destinations()
-	installed, err := t.updateIPVSDNSRules(oldDestinations, snapshot.ipvs.destinations, addIPVSDNSRule, deleteIPVSDNSRule)
-	t.ipvsDNSBypass.Replace(installed)
+func (t *NativeTun) syncIPVSRoutes(snapshot dnsSourceSnapshot) {
+	t.routeMonitor.setIPVSActive(snapshot.hasServices)
+	oldDestinations := t.routeMonitor.ipvsDestinations()
+	installed, err := t.updateIPVSDNSRules(oldDestinations, snapshot.destinations, addIPVSDNSRule, deleteIPVSDNSRule)
+	t.routeMonitor.replaceIPVSDestinations(installed)
 	if err != nil && t.options.Logger != nil {
 		t.options.Logger.Error(E.Cause(err, "update auto-route IPVS DNS bypass"))
 	}
@@ -272,8 +70,8 @@ func (t *NativeTun) refreshIPVSDNSBypass() {
 
 type ipvsDNSRuleOperation func(*netlink.Rule) error
 
-func ipvsDNSDestinationsByFamily(destinations []ipvsDNSDestination) [2][]ipvsDNSDestination {
-	var families [2][]ipvsDNSDestination
+func ipvsDNSDestinationsByFamily(destinations []serviceDNSBackend) [2][]serviceDNSBackend {
+	var families [2][]serviceDNSBackend
 	for _, destination := range destinations {
 		family := 0
 		if destination.endpoint.Addr().Is6() {
@@ -285,12 +83,12 @@ func ipvsDNSDestinationsByFamily(destinations []ipvsDNSDestination) [2][]ipvsDNS
 }
 
 func (t *NativeTun) updateIPVSDNSRules(
-	oldDestinations, newDestinations []ipvsDNSDestination,
+	oldDestinations, newDestinations []serviceDNSBackend,
 	addRule, deleteRule ipvsDNSRuleOperation,
-) ([]ipvsDNSDestination, error) {
+) ([]serviceDNSBackend, error) {
 	oldFamilies := ipvsDNSDestinationsByFamily(oldDestinations)
 	newFamilies := ipvsDNSDestinationsByFamily(newDestinations)
-	var installed []ipvsDNSDestination
+	var installed []serviceDNSBackend
 	var err error
 	for family, next := range newFamilies {
 		current, familyErr := t.updateIPVSDNSFamily(family, oldFamilies[family], next, addRule, deleteRule)
@@ -302,10 +100,10 @@ func (t *NativeTun) updateIPVSDNSRules(
 
 func (t *NativeTun) updateIPVSDNSFamily(
 	family int,
-	oldDestinations, newDestinations []ipvsDNSDestination,
+	oldDestinations, newDestinations []serviceDNSBackend,
 	addRule, deleteRule ipvsDNSRuleOperation,
-) ([]ipvsDNSDestination, error) {
-	active := t.ipvsDNSBypass.serviceActive(family)
+) ([]serviceDNSBackend, error) {
+	active := t.routeMonitor.ipvsActive(family)
 	if len(t.ipvsDNSPending) == 0 && slices.Equal(oldDestinations, newDestinations) {
 		// Retry the firewall even when all policy rules are already installed.
 		if t.dnatBypass != nil {
@@ -313,7 +111,7 @@ func (t *NativeTun) updateIPVSDNSFamily(
 		}
 		return oldDestinations, nil
 	}
-	currentDestinations := make(map[ipvsDNSDestination]struct{}, len(oldDestinations))
+	currentDestinations := make(map[serviceDNSBackend]struct{}, len(oldDestinations))
 	for _, destination := range oldDestinations {
 		currentDestinations[destination] = struct{}{}
 	}
@@ -327,7 +125,7 @@ func (t *NativeTun) updateIPVSDNSFamily(
 					currentDestinations[destination] = struct{}{}
 					t.markIPVSDNSPending(destination)
 				}
-				return sortedIPVSDNSDestinations(currentDestinations), E.Cause(err, "add IPVS DNS bypass rule for ", destination.endpoint)
+				return sortedServiceDNSBackends(currentDestinations), E.Cause(err, "add IPVS DNS bypass rule for ", destination.endpoint)
 			}
 		}
 		currentDestinations[destination] = struct{}{}
@@ -337,7 +135,7 @@ func (t *NativeTun) updateIPVSDNSFamily(
 	// until the firewall has stopped selecting those endpoints.
 	if t.dnatBypass != nil {
 		if err := t.dnatBypass.updateIPVSDNSOutput(family, newDestinations, active); err != nil {
-			return sortedIPVSDNSDestinations(currentDestinations), E.Cause(err, "replace IPVS DNS output rules")
+			return sortedServiceDNSBackends(currentDestinations), E.Cause(err, "replace IPVS DNS output rules")
 		}
 	}
 	for _, destination := range ipvsDNSDestinationDifference(oldDestinations, newDestinations) {
@@ -345,25 +143,25 @@ func (t *NativeTun) updateIPVSDNSFamily(
 		for i := len(rules) - 1; i >= 0; i-- {
 			if err := deleteRule(rules[i]); err != nil {
 				t.markIPVSDNSPending(destination)
-				return sortedIPVSDNSDestinations(currentDestinations), E.Cause(err, "delete IPVS DNS bypass rule for ", destination.endpoint)
+				return sortedServiceDNSBackends(currentDestinations), E.Cause(err, "delete IPVS DNS bypass rule for ", destination.endpoint)
 			}
 		}
 		delete(t.ipvsDNSPending, destination)
 		delete(currentDestinations, destination)
 	}
-	return sortedIPVSDNSDestinations(currentDestinations), nil
+	return sortedServiceDNSBackends(currentDestinations), nil
 }
 
-// A partially applied pair remains in Destinations so refresh can finish
+// A partially applied pair remains in ipvsDestinations so refresh can finish
 // installing it, or remove it if the backend disappears before the retry.
-func (t *NativeTun) markIPVSDNSPending(destination ipvsDNSDestination) {
+func (t *NativeTun) markIPVSDNSPending(destination serviceDNSBackend) {
 	if t.ipvsDNSPending == nil {
-		t.ipvsDNSPending = make(map[ipvsDNSDestination]bool)
+		t.ipvsDNSPending = make(map[serviceDNSBackend]bool)
 	}
 	t.ipvsDNSPending[destination] = true
 }
 
-func (t *NativeTun) ipvsDNSRules(destination ipvsDNSDestination) []*netlink.Rule {
+func (t *NativeTun) ipvsDNSRules(destination serviceDNSBackend) []*netlink.Rule {
 	rule := netlink.NewRule()
 	if destination.endpoint.Addr().Is4() {
 		if len(t.options.Inet4Address) == 0 {
@@ -417,23 +215,23 @@ func deleteIPVSDNSRule(rule *netlink.Rule) error {
 	return err
 }
 
-func readIPVSSnapshot(path string) (ipvsSnapshot, error) {
+func readIPVSSnapshot(path string) (dnsSourceSnapshot, error) {
 	file, err := os.Open(path)
 	if err != nil {
-		return ipvsSnapshot{}, err
+		return dnsSourceSnapshot{}, err
 	}
 	defer file.Close()
 	return parseIPVSSnapshot(file)
 }
 
-func parseIPVSDNSDestinations(reader io.Reader) ([]ipvsDNSDestination, error) {
+func parseIPVSDNSDestinations(reader io.Reader) ([]serviceDNSBackend, error) {
 	snapshot, err := parseIPVSSnapshot(reader)
 	return snapshot.destinations, err
 }
 
-func parseIPVSSnapshot(reader io.Reader) (ipvsSnapshot, error) {
-	var snapshot ipvsSnapshot
-	destinationSet := make(map[ipvsDNSDestination]struct{})
+func parseIPVSSnapshot(reader io.Reader) (dnsSourceSnapshot, error) {
+	var snapshot dnsSourceSnapshot
+	destinationSet := make(map[serviceDNSBackend]struct{})
 	var dnsProtocol int
 	serviceFamily := -1
 	scanner := bufio.NewScanner(reader)
@@ -476,7 +274,7 @@ func parseIPVSSnapshot(reader io.Reader) (ipvsSnapshot, error) {
 					if port == 0 {
 						port = 53
 					} // IPVS retains the virtual port when no backend port is set.
-					destinationSet[ipvsDNSDestination{protocol: dnsProtocol, endpoint: netip.AddrPortFrom(address, port)}] = struct{}{}
+					destinationSet[serviceDNSBackend{protocol: dnsProtocol, endpoint: netip.AddrPortFrom(address, port)}] = struct{}{}
 				}
 			}
 		default:
@@ -485,28 +283,10 @@ func parseIPVSSnapshot(reader io.Reader) (ipvsSnapshot, error) {
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return ipvsSnapshot{}, err
+		return dnsSourceSnapshot{}, err
 	}
-	snapshot.destinations = sortedIPVSDNSDestinations(destinationSet)
+	snapshot.destinations = sortedServiceDNSBackends(destinationSet)
 	return snapshot, nil
-}
-
-func sortedIPVSDNSDestinations(destinationSet map[ipvsDNSDestination]struct{}) []ipvsDNSDestination {
-	destinations := make([]ipvsDNSDestination, 0, len(destinationSet))
-	for destination := range destinationSet {
-		destinations = append(destinations, destination)
-	}
-	sort.Slice(destinations, func(i, j int) bool {
-		addressCompare := destinations[i].endpoint.Addr().Compare(destinations[j].endpoint.Addr())
-		if addressCompare != 0 {
-			return addressCompare < 0
-		}
-		if destinations[i].protocol != destinations[j].protocol {
-			return destinations[i].protocol < destinations[j].protocol
-		}
-		return destinations[i].endpoint.Port() < destinations[j].endpoint.Port()
-	})
-	return destinations
 }
 
 func parseIPVSAddressPort(value string) (netip.Addr, uint16, error) {
@@ -530,12 +310,12 @@ func parseIPVSAddressPort(value string) (netip.Addr, uint16, error) {
 	return address, uint16(portValue), err
 }
 
-func ipvsDNSDestinationDifference(destinations, excluded []ipvsDNSDestination) []ipvsDNSDestination {
-	excludedSet := make(map[ipvsDNSDestination]struct{}, len(excluded))
+func ipvsDNSDestinationDifference(destinations, excluded []serviceDNSBackend) []serviceDNSBackend {
+	excludedSet := make(map[serviceDNSBackend]struct{}, len(excluded))
 	for _, destination := range excluded {
 		excludedSet[destination] = struct{}{}
 	}
-	difference := make([]ipvsDNSDestination, 0, len(destinations))
+	difference := make([]serviceDNSBackend, 0, len(destinations))
 	for _, destination := range destinations {
 		if _, exists := excludedSet[destination]; !exists {
 			difference = append(difference, destination)

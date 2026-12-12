@@ -25,7 +25,7 @@ UDP [fd96::10]:0035 rr
  -> [fd85:1::27]:0035 Masq 1 0 0
 `))
 	require.NoError(t, err)
-	n := &NativeTun{ipvsDNSBypass: &autoRouteIPVSDNSBypass{observed: snapshot.destinations, observedServices: snapshot.services}}
+	n := &NativeTun{routeMonitor: &routeMonitor{observed: snapshot.destinations, observedServices: snapshot.services}}
 	r := &autoRedirect{serviceDNSAddresses: n.ServiceDNSAddresses, serviceDNSDestinations: n.ServiceDNSDestinations}
 	for _, tc := range []struct {
 		ipv6         bool
@@ -39,11 +39,11 @@ UDP [fd96::10]:0035 rr
 func TestServiceDNSObservedTopologySurvivesInstalledState(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "ip_vs")
 	require.NoError(t, os.WriteFile(path, []byte("TCP  0A60000A:0035 rr\n  -> 0A55011B:14E9 Masq 1 0 0\nUDP  0A60000A:0035 rr\n  -> 0A55011B:0035 Masq 1 0 0\n"), 0o600))
-	bypass, err := newAutoRouteIPVSDNSBypass(path)
+	bypass, err := newRouteMonitor(path)
 	require.NoError(t, err)
-	n := &NativeTun{ipvsDNSBypass: bypass}
-	bypass.Replace(nil)
-	require.Empty(t, bypass.Destinations())
+	n := &NativeTun{routeMonitor: bypass}
+	bypass.replaceIPVSDestinations(nil)
+	require.Empty(t, bypass.ipvsDestinations())
 	require.Equal(t, []netip.Addr{netip.MustParseAddr("10.85.1.27")}, n.ServiceDNSAddresses())
 	require.Contains(t, n.ServiceDNSDestinations(), netip.MustParseAddr("10.96.0.10"))
 	require.ElementsMatch(t, []DNSHijackRule{
@@ -65,8 +65,8 @@ func TestServiceDNSPoliciesRefreshInMarkMode(t *testing.T) {
 			require.NoError(t, os.WriteFile(path, []byte("UDP  0A60000A:0035 rr\n  -> "+endpoint+":0035 Masq 1 0 0\n"), 0o600))
 		}
 		write("0A55011B")
-		n.enableAutoRouteIPVSDNSBypass(path)
-		n.refreshIPVSDNSBypass()
+		n.initRouteMonitor(path)
+		n.refreshNetworkTopology()
 		require.Equal(t, 1, updates)
 		rules, err := netlink.RuleList(unix.AF_INET)
 		require.NoError(t, err)
@@ -79,7 +79,7 @@ func TestServiceDNSPoliciesRefreshInMarkMode(t *testing.T) {
 		require.Contains(t, show, "from 10.85.1.27")
 		require.Contains(t, show, "dport 5353")
 		write("0A55011C")
-		n.refreshIPVSDNSBypass()
+		n.refreshNetworkTopology()
 		require.Equal(t, 2, updates)
 		require.Equal(t, []netip.Addr{netip.MustParseAddr("10.85.1.28")}, n.ServiceDNSAddresses())
 		show = runTestIP(t, "-4", "rule", "show")

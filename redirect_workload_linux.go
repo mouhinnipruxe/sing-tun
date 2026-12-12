@@ -62,10 +62,10 @@ func (r *autoRedirect) workloadIngress() ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	network := inspectNetwork(links)
 	var names []string
 	for _, link := range links {
-		name := link.Attrs().Name
-		if isLocalWorkloadIngress(link, links) || isCNIDNSInterface(name) || name == "cilium_host" || name == "bpfin.cali" {
+		if network.roles[link.Attrs().Index]&redirectWorkload != 0 {
 			names = append(names, link.Attrs().Name)
 		}
 	}

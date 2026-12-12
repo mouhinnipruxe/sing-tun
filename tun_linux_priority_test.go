@@ -43,7 +43,7 @@ func TestAutoRoutePolicyPriorityBudget(t *testing.T) {
 			n := &NativeTun{options: Options{
 				Name: "dns-tun", AutoRoute: true, IPRoute2TableIndex: 19001, IPRoute2RuleIndex: 19000,
 				IncludeInterface: []string{"lo"}, ExcludeUID: []ranges.Range[uint32]{{Start: 42, End: 42}},
-			}, dnatBypass: &autoRouteDNATBypass{}, ipvsDNSBypass: &autoRouteIPVSDNSBypass{}}
+			}, dnatBypass: &autoRouteDNATBypass{}, routeMonitor: &routeMonitor{}}
 			if family != "ipv6" {
 				n.options.Inet4Address = []netip.Prefix{netip.MustParsePrefix("198.18.0.1/30")}
 			}

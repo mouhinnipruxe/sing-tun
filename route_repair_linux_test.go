@@ -46,7 +46,7 @@ func TestWideMarkPreservesIPVSSelectors(t *testing.T) {
 			AutoRedirectOutputMark: 0x80000024, IPRoute2RuleIndex: 19000,
 			Inet4Address: []netip.Prefix{netip.MustParsePrefix("198.18.0.1/30")},
 		}}
-		rule := n.ipvsDNSRules(ipvsDNSDestination{protocol: unix.IPPROTO_UDP, endpoint: netip.MustParseAddrPort("192.0.2.10:53")})[0]
+		rule := n.ipvsDNSRules(serviceDNSBackend{protocol: unix.IPPROTO_UDP, endpoint: netip.MustParseAddrPort("192.0.2.10:53")})[0]
 		require.NoError(t, addAutoRouteRule(rule))
 		rules := runTestIP(t, "-4", "rule", "show")
 		require.Contains(t, rules, "fwmark 0x80000021/0x80000025")
