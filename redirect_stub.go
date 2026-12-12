@@ -9,3 +9,7 @@ import (
 func NewAutoRedirect(options AutoRedirectOptions) (AutoRedirect, error) {
 	return nil, os.ErrInvalid
 }
+
+func CleanupAutoRedirect(tableName string) error {
+	return nil
+}
