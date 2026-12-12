@@ -74,11 +74,14 @@ func TestAutoRoutePreservesForwardedServiceReply(t *testing.T) {
 		t.Run(backend, func(t *testing.T) {
 			runCalicoIntegration(t, func() { checkForwardedService(t, backend, 0, "") })
 		})
+		t.Run(backend+"-preexisting-connmark", func(t *testing.T) {
+			runCalicoIntegration(t, func() { checkForwardedService(t, backend, 0, "preexisting-connmark") })
+		})
 	}
 	t.Run("cilium_host_high_output_mark", func(t *testing.T) {
 		runCalicoIntegration(t, func() { checkForwardedService(t, "cilium_host", 0x10000, "") })
 	})
-	for _, mode := range []string{"dnat", "preexisting-connmark", "ecmp"} {
+	for _, mode := range []string{"dnat", "ecmp"} {
 		t.Run(mode, func(t *testing.T) {
 			runCalicoIntegration(t, func() { checkForwardedService(t, "cilium_host", 0, mode) })
 		})
@@ -132,6 +135,14 @@ func checkForwardedService(t *testing.T, backend string, outputMark uint32, mode
 		b, _ := exec.Command("ip", "netns", "exec", names[1], "ss", "-lun").Output()
 		return strings.Contains(string(b), ":18888 ")
 	}, 3*time.Second, 20*time.Millisecond)
+	if mode == "preexisting-connmark" {
+		cmd := exec.Command("nft", "-f", "-")
+		cmd.Stdin = strings.NewReader(`table inet foreign_mark {
+			chain ingress { type filter hook prerouting priority -151; iifname "edge0" ip daddr 10.85.1.27 udp dport 18888 ct mark set ct mark | 0x40000000; }
+		}`)
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(output))
+	}
 	if backend == "cilium_host" {
 		// Include a nonzero cluster ID. Both parts of the Cilium security
 		// identity must still be available to forwarding policy after routing.
@@ -142,8 +153,6 @@ func checkForwardedService(t *testing.T, backend string, outputMark uint32, mode
 			target = "192.0.2.1"
 			runTestIP(t, "route", "add", "203.0.113.7/32", "via", "192.0.2.2", "dev", "edge0")
 			extra = "chain published { type nat hook prerouting priority dstnat; iifname \"edge0\" ip daddr 192.0.2.1 udp dport 18888 dnat ip to 10.85.1.27; }\n"
-		case "preexisting-connmark":
-			extra = "chain foreign_mark { type filter hook prerouting priority mangle; iifname \"edge0\" ip daddr 10.85.1.27 udp dport 18888 ct mark set ct mark | 0x40000000; }\n"
 		}
 		cmd.Stdin = strings.NewReader(
 			"table inet service_identity_test {\n" +
@@ -186,7 +195,7 @@ func checkForwardedService(t *testing.T, backend string, outputMark uint32, mode
 			// This replay pins the client's route to the physical peer.
 			return
 		}
-		if backend == "cilium_host" && mode != "dnat" {
+		if backend == "cilium_host" || mode == "preexisting-connmark" {
 			ct, err := exec.Command("conntrack", "-L", "-p", "udp", "--orig-src", "203.0.113.7", "--orig-dst", "10.85.1.27", "--dport", "18888").CombinedOutput()
 			require.NoError(t, err, string(ct))
 			require.Contains(t, string(ct), fmt.Sprintf("mark=%d", n.options.autoRouteOutputMark()|0x40000000))

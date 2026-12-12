@@ -353,17 +353,14 @@ func (b *autoRouteDNATBypass) replaceNFTServiceForward(i int, scope serviceForwa
 			conn.AddRule(&nftables.Rule{Table: table, Chain: chain, Exprs: append(match, &expr.Verdict{Kind: expr.VerdictJump, Chain: queue.Name})})
 		}
 		for _, up := range scope.uplinks {
-			unclassified := []expr.Any{&expr.Ct{Key: expr.CtKeyMARK, Register: 1}}
-			if scope.cilium {
-				unclassified = append(unclassified, &expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 4, Mask: binaryutil.NativeEndian.PutUint32(ctmask), Xor: make([]byte, 4)})
-			}
-			unclassified = append(unclassified, &expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.NativeEndian.PutUint32(0)})
 			last := append(slices.Clone(transport),
 				&expr.Meta{Key: expr.MetaKeyIIFNAME, Register: 1}, &expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: nftablesIfname(up)},
 				&expr.Ct{Key: expr.CtKeyDIRECTION, Register: 1}, &expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{0}},
 				&expr.Payload{OperationType: expr.PayloadLoad, DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: offset, Len: length},
-				&expr.Lookup{SourceRegister: 1, SetID: set.ID, SetName: set.Name})
-			last = append(last, unclassified...)
+				&expr.Lookup{SourceRegister: 1, SetID: set.ID, SetName: set.Name},
+				&expr.Ct{Key: expr.CtKeyMARK, Register: 1},
+				&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 4, Mask: binaryutil.NativeEndian.PutUint32(ctmask), Xor: make([]byte, 4)},
+				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.NativeEndian.PutUint32(0)})
 			conn.AddRule(&nftables.Rule{Table: table, Chain: chain, Exprs: append(last,
 				&expr.Ct{Key: expr.CtKeyMARK, Register: 1},
 				&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 4, Mask: binaryutil.NativeEndian.PutUint32(^ctmask), Xor: ctmark},
@@ -430,7 +427,8 @@ func (b *autoRouteDNATBypass) replaceIPTablesServiceForward(i int, scope service
 	chain := b.chainName + "-FWD"
 	queue := b.chainName + "-QUEUE"
 	nativeMark := b.options.autoRouteOutputMark()
-	ctmark := fmt.Sprintf("%#x/%#x", nativeMark, b.serviceConnmarkMask(nativeMark))
+	ctmask := b.serviceConnmarkMask(nativeMark)
+	ctmark := fmt.Sprintf("%#x/%#x", nativeMark, ctmask)
 	var buf bytes.Buffer
 	buf.WriteString("*mangle\n")
 	if len(scope.backends) == 0 {
@@ -485,11 +483,7 @@ func (b *autoRouteDNATBypass) replaceIPTablesServiceForward(i int, scope service
 				fmt.Fprintf(&buf, "-A %s -i cali+ -s %s -p %s -m connmark --mark 0 -m mark --mark 0/%#x -j %s\n", chain, addr, proto, b.options.autoRouteDNATBypassMask(), queue)
 			}
 			for _, up := range scope.uplinks {
-				unclassified := "0"
-				if scope.cilium {
-					unclassified = fmt.Sprintf("0/%#x", b.serviceConnmarkMask(nativeMark))
-				}
-				fmt.Fprintf(&buf, "-A %s -i %s -d %s -p %s -m conntrack --ctdir ORIGINAL -m connmark --mark %s -j CONNMARK --set-xmark %s\n", chain, strconv.Quote(up), addr, proto, unclassified, ctmark)
+				fmt.Fprintf(&buf, "-A %s -i %s -d %s -p %s -m conntrack --ctdir ORIGINAL -m connmark --mark 0/%#x -j CONNMARK --set-xmark %s\n", chain, strconv.Quote(up), addr, proto, ctmask, ctmark)
 			}
 			if scope.cilium {
 				// Legacy PREROUTING cannot see the translated destination on
